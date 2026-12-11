@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+
 import { describe, expect, test } from "vitest";
 
 import {
@@ -75,7 +78,11 @@ describe("Pi provider subagent mapper", () => {
 
   test("adds the inline launch task after its descriptor and before child output", () => {
     const index = new PiSubagentIndex();
-    index.noteLaunch("auth-research", { toolCallId: "call_7", task: "Trace token refresh." });
+    index.noteLaunch(
+      "auth-research",
+      { toolCallId: "call_7", task: "Trace token refresh." },
+      "/repo",
+    );
 
     expect(
       index.apply({
@@ -131,7 +138,12 @@ describe("Pi provider subagent mapper", () => {
     const index = new PiSubagentIndex();
     const task = `First line\n\nSecond line\n${"x".repeat(210)}`;
     const description = `${task.replaceAll(/\s+/g, " ").trim().slice(0, 200)}…`;
-    index.noteLaunch("auth-research", { toolCallId: "call_7", task });
+    const launch = parsePiSubagentLaunchCommand(
+      `pi --subagent --subagent-name auth-research --task-file /tmp/task.md --task "${task}"`,
+    );
+    if (!launch) throw new Error("expected inline launch");
+    const { name, ...input } = launch;
+    index.noteLaunch(name, { toolCallId: "call_7", ...input }, "/repo");
 
     const events = index.apply(running);
     expect(upserts(events)[0]?.description).toBe(description);
@@ -154,25 +166,75 @@ describe("Pi provider subagent mapper", () => {
       summary: "Found the flow.",
       details: { messageId: "auth-research:text:1" },
     };
-    index.noteLaunch("auth-research", { toolCallId: "call_7", task: "Trace token refresh." });
+    index.noteLaunch(
+      "auth-research",
+      { toolCallId: "call_7", task: "Trace token refresh." },
+      "/repo",
+    );
     index.apply({ ...running, event });
 
     expect(index.apply({ ...running, event })).toEqual([]);
   });
 
-  test("does not add a prompt row for a task-file launch", () => {
+  test.each([
+    ["--task-file /tmp/task.md", "/tmp/task.md", "/tmp/task.md", "task.md"],
+    ["--task-file=tasks/task.md", "/parent/tasks/task.md", "/parent/tasks/task.md", "task.md"],
+    [
+      "--task-file 'tasks/research (draft).md'",
+      "/parent/tasks/research (draft).md",
+      "</parent/tasks/research (draft).md>",
+      "research (draft).md",
+    ],
+    [
+      '--task-file="/tmp/research(draft).md"',
+      "/tmp/research(draft).md",
+      "</tmp/research(draft).md>",
+      "research(draft).md",
+    ],
+    [
+      "--task-file ~/task.md",
+      resolve(homedir(), "task.md"),
+      resolve(homedir(), "task.md"),
+      "task.md",
+    ],
+  ])("adds a task-file link for %s", (flag, path, destination, basename) => {
     const index = new PiSubagentIndex();
     const launch = parsePiSubagentLaunchCommand(
-      "pi --mode rpc --no-session --subagent --parent-session s1 --subagent-name auth-research --task-file /tmp/task.md",
+      `pi --subagent --subagent-name auth-research ${flag}`,
+    );
+    if (!launch) throw new Error("expected task-file launch");
+    const { name, ...input } = launch;
+    index.noteLaunch(name, { toolCallId: "call_7", ...input }, "/parent");
+
+    const events = index.apply(running);
+    expect(upserts(events)[0]).toMatchObject({ description: path, toolCallId: "call_7" });
+    expect(timelines(events)).toEqual([
+      {
+        type: "timeline",
+        id: "auth-research",
+        item: {
+          type: "assistant_message",
+          text: `Task file: [${basename}](${destination})`,
+          messageId: "pi-subagent:auth-research:launch:call_7",
+        },
+      },
+    ]);
+    expect(index.apply(running)).toEqual([]);
+  });
+
+  test("does not add a launch row for a task read from stdin", () => {
+    const index = new PiSubagentIndex();
+    const launch = parsePiSubagentLaunchCommand(
+      "pi --subagent --subagent-name auth-research --task-file -",
     );
     expect(launch).toEqual({ name: "auth-research" });
-    if (!launch) throw new Error("expected task-file launch");
-    index.noteLaunch(launch.name, {
-      toolCallId: "call_7",
-      ...(launch.task ? { task: launch.task } : {}),
-    });
+    if (!launch) throw new Error("expected stdin launch");
+    const { name, ...input } = launch;
+    index.noteLaunch(name, { toolCallId: "call_7", ...input }, "/parent");
 
-    expect(timelines(index.apply(running))).toEqual([]);
+    const events = index.apply(running);
+    expect(upserts(events)[0]?.description).toBeUndefined();
+    expect(timelines(events)).toEqual([]);
   });
 
   test("maps every terminal task status onto a descriptor status", () => {
@@ -385,7 +447,7 @@ describe("Pi subagent launcher command parsing", () => {
       parsePiSubagentLaunchCommand(
         "pi --mode rpc --no-session --subagent --parent-session s1 --subagent-name audit --task-file /tmp/task.md",
       ),
-    ).toEqual({ name: "audit" });
+    ).toEqual({ name: "audit", taskFile: "/tmp/task.md" });
   });
 
   test("ignores management operations, which are not launches", () => {
@@ -400,6 +462,17 @@ describe("Pi subagent launcher command parsing", () => {
       ),
     ).toBeNull();
   });
+
+  test.each(["--status", "--await", "--cancel", "--transcript", "--respond", "--message"])(
+    "rejects %s even when a task file is present",
+    (flag) => {
+      expect(
+        parsePiSubagentLaunchCommand(
+          `pi --subagent --subagent-name audit --task-file task.md ${flag}`,
+        ),
+      ).toBeNull();
+    },
+  );
 
   test("ignores unrelated commands", () => {
     expect(parsePiSubagentLaunchCommand("npm test -- --subagentish")).toBeNull();

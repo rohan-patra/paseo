@@ -3051,10 +3051,8 @@ export class PiRpcAgentSession implements AgentSession {
     if (typeof command !== "string") return;
     const launch = parsePiSubagentLaunchCommand(command);
     if (!launch) return;
-    this.subagentIndex.noteLaunch(launch.name, {
-      toolCallId,
-      ...(launch.task ? { task: launch.task } : {}),
-    });
+    const { name, ...input } = launch;
+    this.subagentIndex.noteLaunch(name, { toolCallId, ...input }, this.config.cwd);
   }
 
   private handleRuntimeEvent(event: PiRuntimeEvent): void {

@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { basename, resolve } from "node:path";
+
 import type { AgentStreamEvent, AgentTimelineItem } from "../../agent-sdk-types.js";
 import type {
   ProviderSubagentInputEvent,
@@ -81,6 +84,8 @@ export interface PiSubagentUpdate {
 export interface PiSubagentLaunch {
   toolCallId: string;
   task?: string;
+  /** Absolute path, resolved against the parent session's cwd. */
+  taskFile?: string;
 }
 
 interface PiSubagentState {
@@ -117,17 +122,25 @@ export class PiSubagentIndex {
    * The bus payload carries no link back to the parent turn and no task text —
    * the subagents extension strips the prompt before publishing. The launcher
    * command line has both, and the daemon already sees it as an ordinary `bash`
-   * tool call, so correlating by `--subagent-name` is the only place those two
-   * facts exist together.
+   * tool call. Correlate by `--subagent-name` and resolve `--task-file` against
+   * the parent session's cwd. `--task` takes precedence over `--task-file`.
    */
-  noteLaunch(name: string, launch: PiSubagentLaunch): void {
+  noteLaunch(name: string, launch: PiSubagentLaunch, cwd: string): void {
     const key = name.trim();
     if (!key) return;
+    const { task, taskFile, toolCallId } = launch;
     const previous = this.launches.get(key);
-    this.launches.set(key, {
-      toolCallId: launch.toolCallId,
-      task: launch.task ?? previous?.task,
-    });
+    if (task) {
+      this.launches.set(key, { toolCallId, task });
+    } else if (taskFile) {
+      const path = resolve(
+        cwd,
+        taskFile.startsWith("~/") ? homedir() + taskFile.slice(1) : taskFile,
+      );
+      this.launches.set(key, { toolCallId, taskFile: path });
+    } else if (previous?.toolCallId !== toolCallId) {
+      this.launches.set(key, { toolCallId });
+    }
   }
 
   apply(update: PiSubagentUpdate): AgentStreamEvent[] {
@@ -229,7 +242,7 @@ export class PiSubagentIndex {
     const launch = this.launches.get(id);
     const next = {
       ...resolvePiSubagentIdentity(id, state, update),
-      description: launch?.task ? bound(launch.task) : state.description,
+      description: launchDescription(launch) ?? state.description,
       // A publish that carries no metrics yet must not blank a subtitle already
       // shown, so an empty build preserves the previous value.
       subtitle: buildPiSubagentSubtitle(update) ?? state.subtitle,
@@ -267,15 +280,19 @@ export class PiSubagentIndex {
     state: PiSubagentState,
   ): ProviderSubagentInputEvent | null {
     const launch = this.launches.get(id);
-    if (!launch?.task) return null;
+    if (!launch) return null;
     const messageId = `pi-subagent:${id}:launch:${launch.toolCallId}`;
     if (state.launchInputMessageId === messageId) return null;
+    let item: AgentTimelineItem;
+    if (launch.task) {
+      item = { type: "user_message", text: launch.task, messageId };
+    } else if (launch.taskFile) {
+      item = { type: "assistant_message", text: taskFileLink(launch.taskFile), messageId };
+    } else {
+      return null;
+    }
     state.launchInputMessageId = messageId;
-    return {
-      type: "timeline",
-      id,
-      item: { type: "user_message", text: launch.task, messageId },
-    };
+    return { type: "timeline", id, item };
   }
 
   /**
@@ -298,6 +315,10 @@ export class PiSubagentIndex {
     state.eventSequence += 1;
     return piSubagentTimelineItem(update.id.trim(), state, event, state.eventSequence, messageId);
   }
+}
+
+function launchDescription(launch: PiSubagentLaunch | undefined): string | undefined {
+  return launch?.task ? bound(launch.task) : launch?.taskFile;
 }
 
 function resolvePiSubagentIdentity(
@@ -518,29 +539,41 @@ function bound(value: string): string {
 const SUBAGENT_LAUNCH_MARKER = /(^|\s)--subagent(\s|$)/;
 const SUBAGENT_NAME_FLAG = /--subagent-name[\s=]+("([^"]+)"|'([^']+)'|(\S+))/;
 const SUBAGENT_TASK_FLAG = /--task[\s=]+("([^"]*)"|'([^']*)'|(\S+))/;
+const SUBAGENT_TASK_FILE_FLAG = /(?:^|\s)--task-file(?:=|\s+(?!--))("([^"]*)"|'([^']*)'|(\S+))/;
 
 /**
  * Read the launcher facts out of a parent `bash` command line.
  *
  * `extensions/subagents` instructs the model to launch children with
  * `pi --mode rpc --no-session --subagent --parent-session <id> --subagent-name <name> --task "..."`,
- * so this is the parent-side half of the correlation. Management operations
- * (`--status`, `--await`, `--cancel`, …) share the `--subagent` prefix but are not
- * launches; they are rejected by requiring a task payload.
+ * or `--task-file <path>`, so this is the parent-side half of the correlation.
+ * Management operations (`--status`, `--await`, `--cancel`, …) share the
+ * `--subagent` prefix but are explicitly rejected.
  */
 export function parsePiSubagentLaunchCommand(
   command: string,
-): { name: string; task?: string } | null {
+): { name: string; task?: string; taskFile?: string } | null {
   if (!SUBAGENT_LAUNCH_MARKER.test(command)) return null;
-  const nameMatch = command.match(SUBAGENT_NAME_FLAG);
-  const name = nameMatch ? (nameMatch[2] ?? nameMatch[3] ?? nameMatch[4] ?? "") : "";
+  const name = launchFlagValue(command.match(SUBAGENT_NAME_FLAG));
   if (!name) return null;
   const taskMatch = command.match(SUBAGENT_TASK_FLAG);
-  const task = taskMatch ? (taskMatch[2] ?? taskMatch[3] ?? taskMatch[4] ?? "") : "";
-  // The task payload is model-authored prose that can contain anything, so the
-  // management-flag check runs against the command line with it removed.
-  const flags = taskMatch ? command.replace(taskMatch[0], "") : command;
+  const task = launchFlagValue(taskMatch);
+  // Ignore flag-shaped text inside task prose or a task file path.
+  const withoutTask = taskMatch ? command.replace(taskMatch[0], "") : command;
+  const taskFileMatch = withoutTask.match(SUBAGENT_TASK_FILE_FLAG);
+  const flags = taskFileMatch ? withoutTask.replace(taskFileMatch[0], " ") : withoutTask;
   if (/--(status|await|cancel|transcript|respond|message)\b/.test(flags)) return null;
-  if (!task && !/--task-file\b/.test(flags)) return null;
-  return task ? { name, task } : { name };
+  if (task) return { name, task };
+  const taskFile = launchFlagValue(taskFileMatch);
+  if (!taskFile) return null;
+  return taskFile === "-" ? { name } : { name, taskFile };
+}
+
+function launchFlagValue(match: RegExpMatchArray | null): string | undefined {
+  return match?.[2] ?? match?.[3] ?? match?.[4];
+}
+
+function taskFileLink(path: string): string {
+  const destination = /[\s()]/.test(path) ? `<${path}>` : path;
+  return `Task file: [${basename(path)}](${destination})`;
 }

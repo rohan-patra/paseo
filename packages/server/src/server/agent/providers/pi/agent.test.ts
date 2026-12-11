@@ -590,6 +590,44 @@ describe("PiRpcAgentSession", () => {
     await session.close();
   });
 
+  test("resolves a subagent's relative task file against the parent session cwd", async () => {
+    const { pi, session, events } = await createSession();
+    onTestFinished(() => session.close());
+    const fake = pi.latestSession();
+    fake.emit({
+      type: "tool_execution_start",
+      toolCallId: "call_8",
+      toolName: "bash",
+      args: {
+        command:
+          "pi --mode rpc --no-session --subagent --parent-session s1 --background --subagent-name worker --task-file tasks/prompt.txt",
+      },
+    });
+    emitSubagentMarker(fake, { id: "worker", status: "running", cwd: "/child" });
+
+    const taskFile = path.resolve(createConfig().cwd, "tasks/prompt.txt");
+    expect(providerSubagentEvents(events.events)).toEqual([
+      {
+        type: "upsert",
+        id: "worker",
+        title: "worker",
+        status: "running",
+        description: taskFile,
+        toolCallId: "call_8",
+        cwd: "/child",
+      },
+      {
+        type: "timeline",
+        id: "worker",
+        item: {
+          type: "assistant_message",
+          text: `Task file: [prompt.txt](${taskFile})`,
+          messageId: "pi-subagent:worker:launch:call_8",
+        },
+      },
+    ]);
+  });
+
   test("stops scraping subagent widget rows once the relay is live, and keeps shell rows", async () => {
     const { pi, session, events } = await createSession();
     const fake = pi.latestSession();
