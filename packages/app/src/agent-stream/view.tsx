@@ -1,4 +1,5 @@
 import { ChatFind, ChatFindExpansion } from "@/agent-stream/chat-find";
+import { permissionRequestTitle } from "@/agent-stream/permission-title";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import React, {
   forwardRef,
@@ -26,7 +27,9 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useMutation } from "@tanstack/react-query";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
-import { Check, ChevronDown, X } from "lucide-react-native";
+import Check from "lucide-react-native/icons/check";
+import ChevronDown from "lucide-react-native/icons/chevron-down";
+import X from "lucide-react-native/icons/x";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { openExplorerSidebarView } from "@/workspace-tabs/explorer-sidebar";
 import {
@@ -37,6 +40,7 @@ import {
   ToolCall,
   TodoListCard,
   CompactionMarker,
+  ProviderSwitchMarker,
   MessageOuterSpacingProvider,
   type InlinePathTarget,
 } from "@/components/message";
@@ -57,6 +61,7 @@ import { useFileExplorerActions } from "@/hooks/use-file-explorer-actions";
 import { useLoadOlderAgentHistory } from "@/hooks/use-load-older-agent-history";
 import { resolveContentMaxWidth, useSettings } from "@/hooks/use-settings";
 import type { ToastApi } from "@/components/toast-host";
+import { isPromptInActiveSegment } from "@/components/rewind/use-rewind-capabilities";
 import { returnToTimelineTail } from "./timeline-tail-navigation";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { ToolCallDetailsContent } from "@/components/tool-call-details";
@@ -72,8 +77,13 @@ import {
 } from "@/components/user-message/expansion-context";
 import { ToolCallSheetProvider } from "@/components/tool-call-sheet";
 import { createStreamPresentation } from "./presentation";
-import { OverviewToolCallGroupView } from "@/tool-calls/detail-level/overview/view";
+import { isGroupableToolCall } from "@/tool-calls/detail-level/grouping";
+import {
+  TOOL_CALL_RUN_DETAIL_MAX_HEIGHT,
+  ToolCallRunRow,
+} from "@/tool-calls/detail-level/overview/view";
 import { IndentRail } from "@/components/indent-rail";
+import type { LiveTurnInfo } from "./turn-collapse/model";
 import { TurnSummaryLine } from "./turn-collapse/summary-line";
 import { type AgentStreamRenderModel, buildAgentStreamRenderModel } from "./model";
 import { resolveStreamRenderStrategy } from "./strategy-resolver";
@@ -100,6 +110,7 @@ import {
   type BottomAnchorRouteRequest,
 } from "./bottom-anchor-controller";
 import { createAssistantImageOccurrenceKey } from "@/assistant-image/acquisition-cache";
+import { MarkdownOccurrenceContext } from "@/components/markdown/occurrence-context";
 import { AssistantSelectionCopySurface } from "@/assistant-selection-copy/surface";
 import { AssistantFileLinkResolverProvider, createInlinePathOpener } from "@/assistant-file-links";
 import { useOpenOutsideWorkspaceFolder } from "@/workspace/open-in-file-manager/outside-folder";
@@ -118,6 +129,8 @@ import { recordRenderProfileReasons } from "@/utils/render-profiler";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useStreamHistoryWindow } from "./use-stream-history-window";
 import { PluginTimelineItemView, useInstalledTimelineTransform } from "@/plugins/timeline";
+import { PluginChatFooterItems, useInsidePluginChatFooter } from "@/plugins/chat-footer-items";
+import { useInstalledPlugins } from "@/plugins/registry";
 
 function renderLiveAuxiliaryNode(input: {
   pendingPermissions: ReactNode;
@@ -256,6 +269,8 @@ export interface AgentStreamViewProps {
   isAuthoritativeHistoryReady?: boolean;
   isInitialHistoryLoading?: boolean;
   revealInitialHistory?: boolean;
+  /** When supplied, the host pane owns the full-pane initial-fill loading overlay. */
+  onInitialHistoryVisibilityChange?: (visible: boolean) => void;
   /** Tail space required by a transparent overlay rendered at the bottom edge. */
   bottomOverlayTailClearance?: number;
   /** Bottom offset required for controls floating above that overlay. */
@@ -293,10 +308,109 @@ function useRetainedValue<T>(value: T, active: boolean): T {
   return active ? value : retainedRef.current;
 }
 const EMPTY_PENDING_MESSAGE_SUBMISSIONS: readonly PendingMessageSubmission[] = [];
-const GROUPED_TOOL_CALL_DETAIL_MAX_HEIGHT = 200;
 
 function resolveBottomOverlayControlOffset(clearance: number | undefined): number {
   return Math.max(16, clearance ?? 0);
+}
+
+/**
+ * Owns expanded turn state across both active turns (live expanded rail) and closed turns,
+ * keeping a completed turn expanded synchronously when the reader is detached or expanded a call.
+ */
+function useTurnCollapseControl(input: {
+  agentId: string;
+  nearBottom: NearBottom;
+  isTimelineDetached: boolean;
+  toolCallExpansion: ReturnType<typeof useAgentToolCallExpansion>;
+}) {
+  const [expandedTurnHostIds, setExpandedTurnHostIds] = useState<ReadonlySet<string>>(new Set());
+  const [collapsedLiveTurnHostIds, setCollapsedLiveTurnHostIds] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const [trackedLiveTurnAgentId, setTrackedLiveTurnAgentId] = useState(input.agentId);
+  const [trackedLiveTurn, setTrackedLiveTurn] = useState<LiveTurnInfo | null>(null);
+
+  const syncLiveTurn = useCallback(
+    (nextLiveTurn: LiveTurnInfo | null) => {
+      if (trackedLiveTurnAgentId !== input.agentId) {
+        setTrackedLiveTurnAgentId(input.agentId);
+        setTrackedLiveTurn(nextLiveTurn);
+        if (collapsedLiveTurnHostIds.size > 0) {
+          setCollapsedLiveTurnHostIds(new Set());
+        }
+        return;
+      }
+      if (trackedLiveTurn?.hostId !== nextLiveTurn?.hostId) {
+        if (trackedLiveTurn) {
+          const wasManuallyCollapsed = collapsedLiveTurnHostIds.has(trackedLiveTurn.hostId);
+          const shouldAutoKeepOpen =
+            !wasManuallyCollapsed &&
+            (!input.nearBottom.get() ||
+              input.isTimelineDetached ||
+              input.toolCallExpansion.hasManuallyExpandedCall(trackedLiveTurn.callIds));
+          if (shouldAutoKeepOpen && !expandedTurnHostIds.has(trackedLiveTurn.hostId)) {
+            const nextExpanded = new Set(expandedTurnHostIds);
+            nextExpanded.add(trackedLiveTurn.hostId);
+            setExpandedTurnHostIds(nextExpanded);
+          }
+          if (wasManuallyCollapsed) {
+            const nextCollapsed = new Set(collapsedLiveTurnHostIds);
+            nextCollapsed.delete(trackedLiveTurn.hostId);
+            setCollapsedLiveTurnHostIds(nextCollapsed);
+          }
+        }
+        setTrackedLiveTurn(nextLiveTurn);
+        return;
+      }
+      if (
+        trackedLiveTurn &&
+        nextLiveTurn &&
+        trackedLiveTurn.callIds.length !== nextLiveTurn.callIds.length
+      ) {
+        setTrackedLiveTurn(nextLiveTurn);
+      }
+    },
+    [
+      collapsedLiveTurnHostIds,
+      expandedTurnHostIds,
+      input.agentId,
+      input.isTimelineDetached,
+      input.nearBottom,
+      input.toolCallExpansion,
+      trackedLiveTurn,
+      trackedLiveTurnAgentId,
+    ],
+  );
+
+  const setTurnExpanded = useCallback(
+    (hostId: string, expanded: boolean, liveTurnHostId: string | undefined) => {
+      if (liveTurnHostId === hostId) {
+        setCollapsedLiveTurnHostIds((previous) => {
+          const shouldLiveCollapse = !expanded;
+          if (previous.has(hostId) === shouldLiveCollapse) return previous;
+          const next = new Set(previous);
+          if (shouldLiveCollapse) next.add(hostId);
+          else next.delete(hostId);
+          return next;
+        });
+      }
+      setExpandedTurnHostIds((previous) => {
+        if (previous.has(hostId) === expanded) return previous;
+        const next = new Set(previous);
+        if (expanded) next.add(hostId);
+        else next.delete(hostId);
+        return next;
+      });
+    },
+    [],
+  );
+
+  return {
+    expandedTurnHostIds,
+    collapsedLiveTurnHostIds,
+    syncLiveTurn,
+    setTurnExpanded,
+  };
 }
 
 // Keep entry/exit animations off on Android due to RN dispatchDraw crashes
@@ -355,6 +469,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       isAuthoritativeHistoryReady = true,
       isInitialHistoryLoading,
       revealInitialHistory,
+      onInitialHistoryVisibilityChange,
       bottomOverlayTailClearance = 0,
       bottomOverlayControlClearance,
       toast,
@@ -389,8 +504,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const toolCallExpansion = useAgentToolCallExpansion(agentId);
     const userMessageExpansion = useAgentUserMessageExpansion(agentId);
     const expandedToolCallGroups = useExpandedToolCallGroups(toolCallExpansion);
-    const [expandedTurnHostIds, setExpandedTurnHostIds] = useState<ReadonlySet<string>>(new Set());
-
     // Get serverId (fallback to agent's serverId if not provided)
     const resolvedServerId = serverId ?? context.serverId ?? "";
     const transformTimelineItem = useInstalledTimelineTransform(resolvedServerId);
@@ -408,6 +521,10 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const timelineEpoch = useSessionStore(
       (state) => state.sessions[resolvedServerId]?.agentTimelineCursor.get(agentId)?.epoch ?? null,
     );
+    const timelineRewindSeq = useSessionStore((state) => {
+      const rewind = state.sessions[resolvedServerId]?.agentTimelineLatestRewind.get(agentId);
+      return rewind && rewind.epoch === timelineEpoch ? rewind.seq : null;
+    });
     const isTimelineDetached = useSessionStore(
       (state) => state.sessions[resolvedServerId]?.agentTimelineHasNewer.get(agentId) === true,
     );
@@ -522,6 +639,13 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const effectiveStreamHead = useRetainedValue(streamHead, isActive);
     const effectiveTurnPresentation = useRetainedValue(turnPresentation, isActive);
     const isTurnActive = effectiveTurnPresentation.isActive;
+    const turnCollapse = useTurnCollapseControl({
+      agentId,
+      nearBottom,
+      isTimelineDetached,
+      toolCallExpansion,
+    });
+    const { expandedTurnHostIds, collapsedLiveTurnHostIds } = turnCollapse;
     const presentStream = useMemo(() => createStreamPresentation(), []);
     const presentation = useMemo(
       () =>
@@ -532,6 +656,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           display: chatDisplay,
           autoExpandReasoning,
           expandedTurnHostIds,
+          collapsedLiveTurnHostIds,
           isTurnActive,
           activeTurnId: effectiveTurnPresentation.turnId,
         }),
@@ -543,10 +668,12 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         chatDisplay,
         autoExpandReasoning,
         expandedTurnHostIds,
+        collapsedLiveTurnHostIds,
         isTurnActive,
         effectiveTurnPresentation.turnId,
       ],
     );
+    turnCollapse.syncLiveTurn(presentation.turns.liveTurn);
     const {
       start: historyWindowStart,
       hasLocalHistory,
@@ -676,18 +803,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     );
 
     // The summary line holds its row around this; chat find opens a turn without a hold.
-    const setTurnExpanded = useCallback((hostId: string, expanded: boolean) => {
-      setExpandedTurnHostIds((previous) => {
-        if (previous.has(hostId) === expanded) return previous;
-        const next = new Set(previous);
-        if (expanded) {
-          next.add(hostId);
-        } else {
-          next.delete(hostId);
-        }
-        return next;
-      });
-    }, []);
+    const setTurnExpanded = useStableEvent((hostId: string, expanded: boolean) => {
+      turnCollapse.setTurnExpanded(hostId, expanded, presentation.turns.liveTurn?.hostId);
+    });
     // Chat find reveals a match inside a collapsed turn by opening the turn first.
     const revealLoadedMessage = useStableEvent((messageId: string): boolean => {
       const hostId = presentation.turns.hostIdByFoldedMessageId.get(messageId);
@@ -711,8 +829,15 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
 
     const setToolCallGroupExpanded = toolCallExpansion.setGroupExpanded;
 
+    const activeSegmentStartSeq = useSessionStore(
+      (state) =>
+        state.sessions[resolvedServerId]?.agentTimelineCursor.get(agentId)?.activeSegmentStartSeq ??
+        0,
+    );
+
     const renderUserMessageItem = useCallback(
       (layoutItem: StreamLayoutItem, item: Extract<StreamItem, { kind: "user_message" }>) => {
+        const canRewindPrompt = isPromptInActiveSegment(item.timelineCursor, activeSegmentStartSeq);
         return (
           <UserMessage
             itemId={item.id}
@@ -724,7 +849,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
             images={item.images}
             attachments={item.attachments}
             timestamp={item.timestamp.getTime()}
-            capabilities={context.capabilities}
+            capabilities={canRewindPrompt ? context.capabilities : undefined}
             client={client}
             isFirstInGroup={layoutItem.isFirstInUserGroup}
             isLastInGroup={layoutItem.isLastInUserGroup}
@@ -735,7 +860,14 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           />
         );
       },
-      [context.capabilities, agentId, client, pendingClientMessageIds, resolvedServerId],
+      [
+        activeSegmentStartSeq,
+        context.capabilities,
+        agentId,
+        client,
+        pendingClientMessageIds,
+        resolvedServerId,
+      ],
     );
 
     const renderAssistantMessageItem = useCallback(
@@ -778,22 +910,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       ],
     );
 
-    const renderThoughtItem = useCallback(
-      (layoutItem: StreamLayoutItem, item: Extract<StreamItem, { kind: "thought" }>) => {
-        return (
-          <ThoughtSlot
-            itemId={item.id}
-            onInlineDetailsExpandedChangeByItemId={setInlineDetailsExpanded}
-            text={item.text}
-            status={item.status}
-            isLastInSequence={layoutItem.isLastInToolSequence}
-            defaultExpanded={autoExpandReasoning}
-          />
-        );
-      },
-      [autoExpandReasoning, setInlineDetailsExpanded],
-    );
-
     const renderSingleToolCallItem = useCallback(
       (
         item: Extract<StreamItem, { kind: "tool_call" }>,
@@ -819,8 +935,11 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           return (
             <ToolCallSlot
               itemId={item.id}
+              agentId={agentId}
+              itemTimestampMs={item.timestamp.getTime()}
               onInlineDetailsExpandedChangeByItemId={setInlineDetailsExpanded}
               toolName={data.name}
+              mcp={data.mcp}
               error={data.error}
               status={data.status}
               detail={data.detail}
@@ -839,6 +958,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         return (
           <ToolCallSlot
             itemId={item.id}
+            agentId={agentId}
+            itemTimestampMs={item.timestamp.getTime()}
             onInlineDetailsExpandedChangeByItemId={setInlineDetailsExpanded}
             toolName={data.toolName}
             args={data.arguments}
@@ -851,7 +972,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           />
         );
       },
-      [context.cwd, resolvedServerId, setInlineDetailsExpanded, handleToolCallOpenFile],
+      [agentId, context.cwd, resolvedServerId, setInlineDetailsExpanded, handleToolCallOpenFile],
     );
 
     // Read through a stable event so live group updates do not change the renderer identity
@@ -865,20 +986,29 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         item: Extract<StreamItem, { kind: "tool_call" | "thought" }>,
       ) => {
         const group = getToolCallGroup(item.id);
-        if (!group) {
-          return item.kind === "thought"
-            ? renderThoughtItem(layoutItem, item)
-            : renderSingleToolCallItem(item, layoutItem.isLastInToolSequence);
+        // Standalone non-groupable tool calls (`plan`, `speak`) keep their dedicated renderers in `renderSingleToolCallItem`.
+        if (
+          !group &&
+          item.kind === "tool_call" &&
+          !isGroupableToolCall(item, autoExpandReasoning)
+        ) {
+          return renderSingleToolCallItem(item, layoutItem.isLastInToolSequence);
         }
-        const expanded = expandedToolCallGroups.has(group.run.id);
+        const expanded = group ? expandedToolCallGroups.has(group.run.id) : false;
         return (
-          <OverviewToolCallGroupView
+          <ToolCallRunRow
+            item={item}
             group={group}
-            expanded={expanded}
+            isGroupExpanded={expanded}
             isLastInSequence={layoutItem.isLastInToolSequence}
-            onExpandedChange={setToolCallGroupExpanded}
+            cwd={context.cwd}
+            serverId={resolvedServerId}
+            autoExpandReasoning={autoExpandReasoning}
+            onGroupExpandedChange={setToolCallGroupExpanded}
+            onOpenFilePath={handleToolCallOpenFile}
+            onInlineDetailsExpandedChangeByItemId={setInlineDetailsExpanded}
           >
-            {expanded
+            {group && expanded
               ? group.run.calls.map((call, index) => (
                   <React.Fragment key={call.id}>
                     {call.kind === "thought" ? (
@@ -890,28 +1020,31 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                         status={call.status}
                         isLastInSequence={index === group.run.calls.length - 1}
                         defaultExpanded={false}
-                        maxDetailHeight={GROUPED_TOOL_CALL_DETAIL_MAX_HEIGHT}
+                        maxDetailHeight={TOOL_CALL_RUN_DETAIL_MAX_HEIGHT}
                         standalone={false}
                         onInlineDetailsExpandedChangeByItemId={setInlineDetailsExpanded}
                       />
                     ) : (
                       renderSingleToolCallItem(call, index === group.run.calls.length - 1, {
-                        maxDetailHeight: GROUPED_TOOL_CALL_DETAIL_MAX_HEIGHT,
+                        maxDetailHeight: TOOL_CALL_RUN_DETAIL_MAX_HEIGHT,
                         standalone: false,
                       })
                     )}
                   </React.Fragment>
                 ))
               : null}
-          </OverviewToolCallGroupView>
+          </ToolCallRunRow>
         );
       },
       [
+        autoExpandReasoning,
+        context.cwd,
         expandedToolCallGroups,
-        renderThoughtItem,
-        setInlineDetailsExpanded,
         getToolCallGroup,
+        handleToolCallOpenFile,
         renderSingleToolCallItem,
+        resolvedServerId,
+        setInlineDetailsExpanded,
         setToolCallGroupExpanded,
       ],
     );
@@ -946,6 +1079,18 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                 status={item.status}
                 trigger={item.trigger}
                 preTokens={item.preTokens}
+              />
+            );
+
+          case "provider_switch":
+            return (
+              <ProviderSwitchMarker
+                serverId={resolvedServerId}
+                fromProvider={item.fromProvider}
+                toProvider={item.toProvider}
+                fromModel={item.fromModel}
+                toModel={item.toModel}
+                context={item.context}
               />
             );
 
@@ -1109,6 +1254,17 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
           viewportRef,
         }),
     );
+    const insideChatFooter = useInsidePluginChatFooter();
+    const hasChatFooterItems = useInstalledPlugins().some(
+      (plugin) => plugin.serverId === resolvedServerId && plugin.chatFooterItems.length > 0,
+    );
+    const pluginFooters = useMemo(
+      () =>
+        !readOnly && !insideChatFooter && hasChatFooterItems ? (
+          <PluginChatFooterItems agentId={agentId} serverId={resolvedServerId} />
+        ) : null,
+      [readOnly, insideChatFooter, hasChatFooterItems, agentId, resolvedServerId],
+    );
     const renderLiveAuxiliary = useCallback<StreamSegmentRenderers["renderLiveAuxiliary"]>(() => {
       const existingTailSpacing =
         auxiliary.turnFooter && !auxiliary.pendingPermissions ? TURN_FOOTER_BOTTOM_SPACING : 0;
@@ -1174,6 +1330,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         agentId={agentId}
         serverId={resolvedServerId}
         epoch={timelineEpoch}
+        rewindSeq={timelineRewindSeq}
         items={findItems}
         viewportRef={viewportRef}
         revealLoadedMessage={revealLoadedMessage}
@@ -1193,11 +1350,13 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                     boundary,
                     renderers,
                     listEmptyComponent,
+                    pluginFooters,
                     viewportRef,
                     routeBottomAnchorRequest,
                     isAuthoritativeHistoryReady,
                     isInitialHistoryLoading,
                     revealInitialHistory,
+                    onInitialHistoryVisibilityChange,
                     onNearBottomChange: nearBottom.set,
                     onReadingPositionChange: handleReadingPositionChange,
                     onNearHistoryStart: loadOlder,
@@ -1206,7 +1365,9 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
                     olderHistoryProgressKey: progressKey,
                     scrollEnabled: streamScrollEnabled,
                     listStyle: stylesheet.list,
-                    baseListContentContainerStyle: stylesheet.listContentContainer,
+                    baseListContentContainerStyle: isMobile
+                      ? stylesheet.listContentContainerCompact
+                      : stylesheet.listContentContainerWide,
                     forwardListContentContainerStyle: stylesheet.forwardListContentContainer,
                     contentMaxWidth,
                     outlineInset,
@@ -1351,6 +1512,9 @@ function agentStreamViewPropsEqual(
   if (left.revealInitialHistory !== right.revealInitialHistory) {
     reasons.push("revealInitialHistory");
   }
+  if (left.onInitialHistoryVisibilityChange !== right.onInitialHistoryVisibilityChange) {
+    reasons.push("onInitialHistoryVisibilityChange");
+  }
   if (left.bottomOverlayTailClearance !== right.bottomOverlayTailClearance) {
     reasons.push("bottomOverlayTailClearance");
   }
@@ -1375,6 +1539,8 @@ interface ToolCallSlotProps extends Omit<
   "onInlineDetailsExpandedChange"
 > {
   itemId: string;
+  agentId?: string;
+  itemTimestampMs?: number;
   onInlineDetailsExpandedChangeByItemId: (itemId: string, expanded: boolean) => void;
 }
 
@@ -1406,7 +1572,7 @@ function ThoughtSlot({
       itemId={itemId}
       onInlineDetailsExpandedChangeByItemId={onInlineDetailsExpandedChangeByItemId}
       toolName="thinking"
-      args={revealedText}
+      args={revealedText.trimEnd()}
       status={status === "ready" ? "completed" : "executing"}
       isLastInSequence={isLastInSequence}
       defaultExpanded={defaultExpanded}
@@ -1419,6 +1585,8 @@ function ThoughtSlot({
 
 function ToolCallSlot({
   itemId,
+  agentId,
+  itemTimestampMs,
   onInlineDetailsExpandedChangeByItemId,
   ...rest
 }: ToolCallSlotProps) {
@@ -1426,8 +1594,17 @@ function ToolCallSlot({
     (expanded: boolean) => onInlineDetailsExpandedChangeByItemId(itemId, expanded),
     [onInlineDetailsExpandedChangeByItemId, itemId],
   );
+  const occurrenceContext = useMemo(
+    () => ({
+      occurrenceKey: agentId ? createAssistantImageOccurrenceKey({ agentId, itemId }) : undefined,
+      itemTimestampMs,
+    }),
+    [agentId, itemId, itemTimestampMs],
+  );
   return (
-    <ToolCall {...rest} itemId={itemId} onInlineDetailsExpandedChange={handleExpandedChange} />
+    <MarkdownOccurrenceContext.Provider value={occurrenceContext}>
+      <ToolCall {...rest} itemId={itemId} onInlineDetailsExpandedChange={handleExpandedChange} />
+    </MarkdownOccurrenceContext.Provider>
   );
 }
 
@@ -1509,7 +1686,7 @@ function PermissionRequestCard({
   const isPlanRequest = request.kind === "plan";
   const title = isPlanRequest
     ? t("agentStream.permission.plan")
-    : (request.title ?? request.name ?? t("agentStream.permission.required"));
+    : (permissionRequestTitle(request) ?? t("agentStream.permission.required"));
   const description = request.description ?? "";
   const resolvedToolCallDetail = useMemo(
     () =>
@@ -1630,6 +1807,16 @@ function PermissionRequestCard({
     [isMobile],
   );
 
+  const occurrenceContext = useMemo(
+    () => ({
+      occurrenceKey: createAssistantImageOccurrenceKey({
+        agentId: permission.agentId,
+        itemId: `permission:${permission.request.id}`,
+      }),
+    }),
+    [permission.agentId, permission.request.id],
+  );
+
   if (request.kind === "question") {
     const responseFailed =
       permissionMutation.isError &&
@@ -1637,12 +1824,14 @@ function PermissionRequestCard({
       permissionMutation.variables?.requestId === permission.request.id;
     const responseError = responseFailed ? t("message.question.responseFailed") : null;
     return (
-      <QuestionFormCard
-        permission={permission}
-        onRespond={handleResponse}
-        isResponding={isResponding}
-        responseError={responseError}
-      />
+      <MarkdownOccurrenceContext.Provider value={occurrenceContext}>
+        <QuestionFormCard
+          permission={permission}
+          onRespond={handleResponse}
+          isResponding={isResponding}
+          responseError={responseError}
+        />
+      </MarkdownOccurrenceContext.Provider>
     );
   }
 
@@ -1682,39 +1871,43 @@ function PermissionRequestCard({
 
   if (isPlanRequest && planMarkdown) {
     return (
-      <PlanCard
-        title={title}
-        description={description}
-        text={planMarkdown}
-        outcome="pending"
-        footer={footer}
-        testID="permission-plan-card"
-        disableOuterSpacing
-      />
+      <MarkdownOccurrenceContext.Provider value={occurrenceContext}>
+        <PlanCard
+          title={title}
+          description={description}
+          text={planMarkdown}
+          outcome="pending"
+          footer={footer}
+          testID="permission-plan-card"
+          disableOuterSpacing
+        />
+      </MarkdownOccurrenceContext.Provider>
     );
   }
 
   return (
-    <View style={permissionStyles.container}>
-      <Text style={permissionStyles.title}>{title}</Text>
+    <MarkdownOccurrenceContext.Provider value={occurrenceContext}>
+      <View style={permissionStyles.container}>
+        <Text style={permissionStyles.title}>{title}</Text>
 
-      {description ? <Text style={permissionStyles.description}>{description}</Text> : null}
+        {description ? <Text style={permissionStyles.description}>{description}</Text> : null}
 
-      {planMarkdown ? (
-        <PlanCard
-          title={t("agentStream.permission.proposedPlan")}
-          text={planMarkdown}
-          testID="permission-plan-card"
-          disableOuterSpacing
-        />
-      ) : null}
+        {planMarkdown ? (
+          <PlanCard
+            title={t("agentStream.permission.proposedPlan")}
+            text={planMarkdown}
+            testID="permission-plan-card"
+            disableOuterSpacing
+          />
+        ) : null}
 
-      {!isPlanRequest ? (
-        <ToolCallDetailsContent detail={resolvedToolCallDetail} maxHeight={200} />
-      ) : null}
+        {!isPlanRequest ? (
+          <ToolCallDetailsContent detail={resolvedToolCallDetail} maxHeight={200} />
+        ) : null}
 
-      {footer}
-    </View>
+        {footer}
+      </View>
+    </MarkdownOccurrenceContext.Provider>
   );
 }
 
@@ -1729,13 +1922,15 @@ const stylesheet = StyleSheet.create((theme) => ({
     alignSelf: "center",
     paddingHorizontal: theme.spacing[2],
   },
-  listContentContainer: {
+  listContentContainerCompact: {
     paddingVertical: 0,
     flexGrow: 1,
-    paddingHorizontal: {
-      xs: theme.spacing[3],
-      md: theme.spacing[4],
-    },
+    paddingHorizontal: theme.spacing[3],
+  },
+  listContentContainerWide: {
+    paddingVertical: 0,
+    flexGrow: 1,
+    paddingHorizontal: theme.spacing[4],
   },
   forwardListContentContainer: {
     paddingTop: theme.spacing[4],

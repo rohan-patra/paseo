@@ -23,6 +23,7 @@ import {
   isUnreconciledLocalUserMessage,
   type AgentToolCallData,
   type StreamItem,
+  type TimelinePosition,
 } from "@/types/stream";
 import type { UnsettledTurn } from "@/timeline/turn-liveness";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
@@ -85,7 +86,15 @@ const IsoDateSchema = z.iso.datetime();
 const TimelinePositionSchema = z.strictObject({
   epoch: z.string(),
   seq: z.number().int().nonnegative(),
+  // COMPAT(timelineRewindOperations): absent on caches written before rows were anchored, added in
+  // v0.18.0, remove after 2027-05-25. Such a cache is not restored; the chat loads its tail instead.
+  anchorSeq: z.number().int().nonnegative().optional(),
 });
+type StoredTimelinePosition = z.infer<typeof TimelinePositionSchema>;
+
+function isAnchored(position: StoredTimelinePosition | undefined): boolean {
+  return position === undefined || position.anchorSeq !== undefined;
+}
 const PluginTimelineDataSchema: z.ZodType<PluginTimelineData> = z.lazy(() =>
   z.union([
     z.null(),
@@ -163,6 +172,23 @@ const StoredTimelineItemSchema = z.discriminatedUnion("kind", [
     status: z.enum(["loading", "completed"]),
     trigger: z.enum(["auto", "manual"]).optional(),
     preTokens: z.number().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ...TimelineItemBaseShape,
+    kind: z.literal("provider_switch"),
+    fromProvider: AgentProviderSchema,
+    toProvider: AgentProviderSchema,
+    fromModel: z.string().nullable().optional(),
+    toModel: z.string().nullable().optional(),
+    fromSessionId: z.string().nullable().optional(),
+    toSessionId: z.string().nullable().optional(),
+    context: z.strictObject({
+      includedItems: z.number().int().nonnegative(),
+      truncated: z.boolean(),
+      charCount: z.number().int().nonnegative(),
+      budgetChars: z.number().int().positive(),
+      omittedReasons: z.array(z.string()).optional(),
+    }),
   }),
   z.strictObject({
     ...TimelineItemBaseShape,
@@ -244,6 +270,7 @@ const StoredAgentSnapshotSchema = z.strictObject({
   lastUserMessageAt: IsoDateSchema.nullable(),
   status: AgentStatusSchema,
   backgroundWork: AgentBackgroundWorkSummarySchema.optional(),
+  waitingOn: z.number().int().nonnegative().optional(),
   activeTurn: z
     .strictObject({
       turnId: z.string(),
@@ -338,8 +365,14 @@ const StoredWorkspaceSchema = z.strictObject({
   labels: z.array(z.string()).optional(),
   // Require metadata so older rows written before metadata was cached invalidate the workspace cursor.
   metadata: z.record(z.string(), z.unknown() as z.ZodType<JsonValue>),
-  status: z.enum(["needs_input", "failed", "running", "attention", "done"]),
+  status: z.enum(["needs_input", "failed", "running", "waiting", "attention", "done"]),
   statusEnteredAt: IsoDateSchema.nullable(),
+  // Required, with null for a daemon that does not send it: a row cached without the key would
+  // restore as "waiting on nothing" and the current cursor would never bring the count back.
+  waitingOn: z.number().int().nonnegative().nullable(),
+  // Required for the same reason as waitingOn: a row cached without it would restore with no
+  // heartbeats under a current cursor.
+  heartbeatCount: z.number().int().nonnegative().nullable(),
   activityAt: z.null(),
   archivingAt: z.string().nullable(),
   diffStat: z.strictObject({ additions: z.number(), deletions: z.number() }).nullable(),
@@ -369,6 +402,7 @@ const StoredTimelineSchema = z.strictObject({
       epoch: z.string(),
       startSeq: z.number().int().nonnegative(),
       endSeq: z.number().int().nonnegative(),
+      activeSegmentStartSeq: z.number().int().nonnegative().optional(),
     })
     .nullable(),
   hasOlder: z.boolean(),
@@ -430,6 +464,10 @@ function deserializeTimeline(stored: StoredTimeline | null): CachedTimeline | nu
   if (!stored) {
     return null;
   }
+  // A rewind retires rows by anchor, so an unanchored row could not be retired.
+  if (!stored.items.every((item) => isAnchored(item.timelineCursor))) {
+    return null;
+  }
   return {
     agentId: stored.agentId,
     items: stored.items.map(deserializeTimelineItem),
@@ -463,6 +501,7 @@ function serializeAgentToolCall(data: AgentToolCallData): StoredToolCall {
     callId: data.callId,
     name: data.name,
     detail: data.detail,
+    ...(data.mcp ? { mcp: data.mcp } : {}),
     ...(data.metadata ? { metadata: data.metadata } : {}),
     ...(data.agentMessage ? { agentMessage: data.agentMessage } : {}),
   };
@@ -474,6 +513,26 @@ function serializeAgentToolCall(data: AgentToolCallData): StoredToolCall {
     case "failed":
       return { ...base, status: data.status, error: data.error };
   }
+}
+
+function serializeProviderSwitchItem(
+  base: ReturnType<typeof timelineBase>,
+  item: Extract<StreamItem, { kind: "provider_switch" }>,
+): StoredTimelineItem | null {
+  if (!item.context || item.pendingClientMessageId !== undefined) {
+    return null;
+  }
+  return {
+    ...base,
+    kind: item.kind,
+    fromProvider: item.fromProvider,
+    toProvider: item.toProvider,
+    ...(item.fromModel !== undefined ? { fromModel: item.fromModel } : {}),
+    ...(item.toModel !== undefined ? { toModel: item.toModel } : {}),
+    ...(item.fromSessionId !== undefined ? { fromSessionId: item.fromSessionId } : {}),
+    ...(item.toSessionId !== undefined ? { toSessionId: item.toSessionId } : {}),
+    context: item.context,
+  };
 }
 
 function serializeTimelineItem(item: StreamItem): StoredTimelineItem | null {
@@ -521,6 +580,8 @@ function serializeTimelineItem(item: StreamItem): StoredTimelineItem | null {
         ...(item.trigger ? { trigger: item.trigger } : {}),
         ...(item.preTokens !== undefined ? { preTokens: item.preTokens } : {}),
       };
+    case "provider_switch":
+      return serializeProviderSwitchItem(base, item);
     case "tool_call":
       if (item.payload.source !== "agent") return null;
       return {
@@ -546,11 +607,20 @@ function serializeTimelineItem(item: StreamItem): StoredTimelineItem | null {
   }
 }
 
+function anchoredPosition(position: StoredTimelinePosition | undefined): {
+  timelineCursor?: TimelinePosition;
+} {
+  if (!position || position.anchorSeq === undefined) return {};
+  return {
+    timelineCursor: { epoch: position.epoch, seq: position.seq, anchorSeq: position.anchorSeq },
+  };
+}
+
 function deserializeTimelineItem(item: StoredTimelineItem): StreamItem {
   if (item.kind === "plugin") {
     return {
       id: item.id,
-      ...(item.timelineCursor ? { timelineCursor: item.timelineCursor } : {}),
+      ...anchoredPosition(item.timelineCursor),
       ...(item.turnId ? { turnId: item.turnId } : {}),
       timestamp: new Date(item.timestamp),
       kind: item.kind,
@@ -564,12 +634,37 @@ function deserializeTimelineItem(item: StoredTimelineItem): StreamItem {
   return deserializeBuiltinTimelineItem(item);
 }
 
+// COMPAT(userMessageRowId): added in v0.18.2, remove after 2027-06-01.
+// Earlier builds stored batched user rows under the shared provider messageId instead of clientMessageId.
+function storedUserMessageRowId(
+  item: Extract<StoredTimelineItem, { kind: "user_message" }>,
+): string {
+  return item.clientMessageId && item.id === item.messageId ? item.clientMessageId : item.id;
+}
+
+function deserializeProviderSwitchItem(
+  base: { id: string; timelineCursor?: TimelinePosition; turnId?: string; timestamp: Date },
+  item: Extract<StoredTimelineItem, { kind: "provider_switch" }>,
+): StreamItem {
+  return {
+    ...base,
+    kind: item.kind,
+    fromProvider: item.fromProvider,
+    toProvider: item.toProvider,
+    ...(item.fromModel !== undefined ? { fromModel: item.fromModel } : {}),
+    ...(item.toModel !== undefined ? { toModel: item.toModel } : {}),
+    ...(item.fromSessionId !== undefined ? { fromSessionId: item.fromSessionId } : {}),
+    ...(item.toSessionId !== undefined ? { toSessionId: item.toSessionId } : {}),
+    context: item.context,
+  };
+}
+
 function deserializeBuiltinTimelineItem(
   item: Exclude<StoredTimelineItem, { kind: "plugin" }>,
 ): StreamItem {
   const base = {
     id: item.id,
-    ...(item.timelineCursor ? { timelineCursor: item.timelineCursor } : {}),
+    ...anchoredPosition(item.timelineCursor),
     ...(item.turnId ? { turnId: item.turnId } : {}),
     timestamp: new Date(item.timestamp),
   };
@@ -577,6 +672,7 @@ function deserializeBuiltinTimelineItem(
     case "user_message":
       return {
         ...base,
+        id: storedUserMessageRowId(item),
         kind: item.kind,
         ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
         ...(item.messageId ? { messageId: item.messageId } : {}),
@@ -616,31 +712,36 @@ function deserializeBuiltinTimelineItem(
         ...(item.trigger ? { trigger: item.trigger } : {}),
         ...(item.preTokens !== undefined ? { preTokens: item.preTokens } : {}),
       };
-    case "tool_call": {
-      const tool = item.item;
-      if (tool.type !== "tool_call") {
-        throw new Error("Stored tool call contains a non-tool timeline item");
-      }
+    case "provider_switch":
+      return deserializeProviderSwitchItem(base, item);
+    case "tool_call":
       return {
         ...base,
         kind: item.kind,
         ...(item.turnMetrics ? { turnMetrics: item.turnMetrics } : {}),
-        payload: {
-          source: "agent",
-          data: {
-            provider: item.provider,
-            callId: tool.callId,
-            name: tool.name,
-            status: tool.status,
-            error: tool.error,
-            detail: tool.detail,
-            ...(tool.metadata ? { metadata: tool.metadata } : {}),
-            ...(tool.agentMessage ? { agentMessage: tool.agentMessage } : {}),
-          },
-        },
+        payload: { source: "agent", data: deserializeAgentToolCall(item) },
       };
-    }
   }
+}
+
+function deserializeAgentToolCall(
+  stored: Extract<StoredTimelineItem, { kind: "tool_call" }>,
+): AgentToolCallData {
+  const tool = stored.item;
+  if (tool.type !== "tool_call") {
+    throw new Error("Stored tool call contains a non-tool timeline item");
+  }
+  return {
+    provider: stored.provider,
+    callId: tool.callId,
+    name: tool.name,
+    status: tool.status,
+    error: tool.error,
+    detail: tool.detail,
+    ...(tool.mcp ? { mcp: tool.mcp } : {}),
+    ...(tool.metadata ? { metadata: tool.metadata } : {}),
+    ...(tool.agentMessage ? { agentMessage: tool.agentMessage } : {}),
+  };
 }
 
 function serializeProjectPlacement(agent: Agent): StoredAgent["projectPlacement"] {
@@ -648,7 +749,7 @@ function serializeProjectPlacement(agent: Agent): StoredAgent["projectPlacement"
 }
 
 function serializeAgentTurn(agent: Agent): NonNullable<StoredAgent["turn"]> {
-  if (agent.turn.phase === "idle") return { phase: "idle" };
+  if (agent.turn.phase !== "open") return { phase: "idle" };
   return {
     phase: "open",
     turnId: agent.turn.turnId,
@@ -713,6 +814,7 @@ function serializeAgent(agent: Agent): StoredAgent {
     ...(agent.background ? { background: true } : {}),
     requiresAttention: agent.requiresAttention ?? false,
     backgroundWork: agent.backgroundWork,
+    waitingOn: agent.waitingOn,
     attentionReason: agent.attentionReason ?? null,
     attentionTimestamp: agent.attentionTimestamp?.toISOString() ?? null,
     archivedAt: agent.archivedAt?.toISOString() ?? null,
@@ -746,7 +848,12 @@ function deserializeAgent(serverId: string, stored: StoredAgent): Agent {
 }
 
 function restoreWorkspace(stored: StoredWorkspace): WorkspaceDescriptor {
-  return normalizeWorkspaceDescriptor({ ...stored, createdAt: stored.createdAt ?? undefined });
+  return normalizeWorkspaceDescriptor({
+    ...stored,
+    createdAt: stored.createdAt ?? undefined,
+    waitingOn: stored.waitingOn ?? undefined,
+    heartbeatCount: stored.heartbeatCount ?? undefined,
+  });
 }
 
 function serializeWorkspace(workspace: WorkspaceDescriptor): StoredWorkspace {
@@ -772,6 +879,8 @@ function serializeWorkspace(workspace: WorkspaceDescriptor): StoredWorkspace {
     metadata: workspace.metadata ?? {},
     status: workspace.status,
     statusEnteredAt: workspace.statusEnteredAt?.toISOString() ?? null,
+    waitingOn: workspace.waitingOn ?? null,
+    heartbeatCount: workspace.heartbeatCount ?? null,
     activityAt: null,
     archivingAt: workspace.archivingAt,
     diffStat: workspace.diffStat,
@@ -783,6 +892,7 @@ function serializeWorkspace(workspace: WorkspaceDescriptor): StoredWorkspace {
       ...(script.localProxyUrl !== undefined ? { localProxyUrl: script.localProxyUrl } : {}),
       ...(script.publicProxyUrl !== undefined ? { publicProxyUrl: script.publicProxyUrl } : {}),
       proxyUrl: script.proxyUrl,
+      ...(script.tunnel !== undefined ? { tunnel: script.tunnel } : {}),
       lifecycle: script.lifecycle,
       health: script.health,
       exitCode: script.exitCode,
@@ -849,7 +959,14 @@ function serializeTimeline(timeline: CachedTimeline): StoredTimeline | null {
     agentId: timeline.agentId,
     items,
     range: canPersistCoverage
-      ? { epoch: range.epoch, startSeq: range.startSeq, endSeq: range.endSeq }
+      ? {
+          epoch: range.epoch,
+          startSeq: range.startSeq,
+          endSeq: range.endSeq,
+          ...(range.activeSegmentStartSeq !== undefined
+            ? { activeSegmentStartSeq: range.activeSegmentStartSeq }
+            : {}),
+        }
       : null,
     hasOlder: canPersistCoverage ? timeline.hasOlder : false,
     ...(timeline.unsettledTurn

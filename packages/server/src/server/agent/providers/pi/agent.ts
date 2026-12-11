@@ -47,8 +47,11 @@ import {
   type ListImportableSessionsOptions,
   type ProviderCatalog,
   type ProviderRefreshContext,
+  type ConversationRewindCut,
+  RewindNotAppliedError,
 } from "../../agent-sdk-types.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
+import { StaleProviderSessionError } from "../../stale-provider-session-error.js";
 import { createCliInstallation } from "../cli-installation.js";
 import {
   compareWithLatestRelease,
@@ -89,6 +92,12 @@ import {
   piExtensionRuntimeBridge,
   type PiExtensionEventOutput,
 } from "./extensions/index.js";
+import {
+  isRecord,
+  optionalString,
+  QUESTION_RESPONSE_HEADER,
+  resolveAllowedExtensionUiAnswer,
+} from "./extension-ui-answer.js";
 import { resolveResumeProcessCwd } from "../resume-process-cwd.js";
 import { revertPiConversation } from "./rewind.js";
 import {
@@ -130,6 +139,7 @@ import {
 import { mapPiTodoWrite } from "./todo-mapper.js";
 
 const PI_PROVIDER = "pi";
+const PI_PROJECT_TRUST_ARGS = ["--approve"];
 const DEFAULT_PI_THINKING_LEVEL: PiThinkingLevel = "medium";
 const PI_BINARY_COMMAND = process.env.PI_COMMAND ?? process.env.PI_ACP_PI_COMMAND ?? "pi";
 const PASEO_PI_TREE_EXTENSION_COMMAND = "paseo_tree";
@@ -143,7 +153,6 @@ const PASEO_PI_SUBAGENT_MARKER = "PASEO_SUBAGENT";
 const MAX_PI_STARTUP_SUBAGENT_UPDATES = 256;
 const DEFAULT_PI_EXTENSION_RESULT_TIMEOUT_MS = 30_000;
 const DEFAULT_PI_RPC_TIMEOUT_MS = 60_000;
-const QUESTION_RESPONSE_HEADER = "Response";
 
 export const PiProviderOptionsSchema = z
   .object({
@@ -206,6 +215,7 @@ const PI_CAPABILITIES: AgentCapabilityFlags = {
   supportsSessionListing: true,
   supportsDynamicModes: true,
   supportsMcpServers: false,
+  supportsAppendSystemPrompt: true,
   supportsReasoningStream: true,
   supportsToolInvocations: true,
   supportsRewindConversation: true,
@@ -495,6 +505,15 @@ function buildResumeConfig(
   };
 }
 
+function resolvePiProjectTrustArgs(
+  launchContext: AgentLaunchContext | undefined,
+  config: AgentSessionConfig,
+): string[] | undefined {
+  return launchContext?.approveProjectResources && config.internal !== true
+    ? PI_PROJECT_TRUST_ARGS
+    : undefined;
+}
+
 function buildResumeStartInput(input: {
   resumeConfig: PiResumeConfig;
   processCwd: string;
@@ -511,6 +530,7 @@ function buildResumeStartInput(input: {
     thinkingOptionId: normalizePiThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
     mcpConfigPath: input.mcpConfigFile?.path,
     extensionPaths: input.paseoExtension ? [input.paseoExtension.path] : undefined,
+    extraArgs: resolvePiProjectTrustArgs(input.launchContext, input.resumeConfig.config),
   };
 }
 
@@ -998,14 +1018,6 @@ function latestPiErrorMessage(messages: PiAgentMessage[]): string | null {
 function isPiAbortedTerminalResponse(messages: PiAgentMessage[]): boolean {
   const latestAssistant = messages.findLast((message) => message.role === "assistant");
   return latestAssistant?.stopReason?.toLowerCase() === "aborted";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function optionalString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
 }
 
 function toNotificationLevel(value: unknown): "info" | "warning" | "error" {
@@ -1531,15 +1543,6 @@ function buildExtensionUiQuestionPermission(
   };
 }
 
-function firstPermissionAnswer(input: AgentMetadata | undefined): string | null {
-  const answers = isRecord(input?.answers) ? input.answers : null;
-  if (!answers) {
-    return null;
-  }
-  const first = Object.values(answers).find((value) => typeof value === "string");
-  return typeof first === "string" ? first : null;
-}
-
 function buildExtensionUiResponse(
   request: AgentPermissionRequest,
   response: AgentPermissionResponse,
@@ -1549,10 +1552,7 @@ function buildExtensionUiResponse(
   }
 
   const method = optionalString(request.metadata?.extensionUiMethod);
-  const answer = firstPermissionAnswer(response.updatedInput);
-  if (answer === null) {
-    return { cancelled: true };
-  }
+  const answer = resolveAllowedExtensionUiAnswer(request, response);
 
   if (method === "confirm") {
     return { confirmed: /^yes$/i.test(answer.trim()) };
@@ -1663,6 +1663,9 @@ export class PiRpcAgentSession implements AgentSession {
   private readonly pendingNoTurnOutputs: Array<{ turnId: string; message: string }> = [];
   private readonly pendingNoTurnUiItems: Array<{ turnId: string; item: AgentTimelineItem }> = [];
   private activePromptRequestId: string | null = null;
+  // Pi answers `prompt` only after extension preflight (input handlers, the compaction check and
+  // before_agent_start), so events can arrive for a turn whose prompt is still unanswered.
+  private promptPreflight: { turnId: string; sawCustomMessage: boolean } | null = null;
   private readonly pendingPromptResults = new Map<string, boolean>();
   private readonly pendingSteerSubmissions: PiPendingSteerSubmission[] = [];
   currentLeafOverrideId: string | null | undefined;
@@ -1693,7 +1696,7 @@ export class PiRpcAgentSession implements AgentSession {
     this.emit({ type: "session_metrics_updated", provider: this.provider, metrics }),
   );
   private closed = false;
-  private runtimeDead = false;
+  private runtimeExit: "unexpected" | "stopped" | null = null;
   // Pi reports an aborted OpenAI Responses stream before the abort RPC resolves.
   // Identifies the turn an in-flight interrupt() targets so late aborted
   // terminal responses are suppressed instead of surfacing as failures.
@@ -1739,7 +1742,12 @@ export class PiRpcAgentSession implements AgentSession {
     this.startupSubagents = this.closeAfterHistory ? null : options.startupSubagents;
     this.extensionTimeoutMs = options.extensionTimeoutMs ?? DEFAULT_PI_EXTENSION_RESULT_TIMEOUT_MS;
     this.logger = options.logger;
-    this.extensionHost = createPiExtensionHost(this.logger);
+    this.extensionHost = createPiExtensionHost(
+      this.logger,
+      undefined,
+      undefined,
+      this.mcpServerNames(),
+    );
     this.extensionHost.follow((event) => {
       if (!this.closeController.signal.aborted) this.emit(event);
     });
@@ -1789,9 +1797,7 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   async startTurn(prompt: AgentPromptInput, options?: AgentRunOptions): Promise<StartTurnResult> {
-    if (this.runtimeDead) {
-      throw new Error("Pi process exited. Reload agent before sending another message.");
-    }
+    this.requireRuntimeForPrompt();
     const abortGeneration = this.abortGeneration;
     if (this.abortInFlight) {
       // A rejected abort propagates here so the turn fails visibly instead of
@@ -1801,9 +1807,7 @@ export class PiRpcAgentSession implements AgentSession {
     if (abortGeneration !== this.abortGeneration) {
       throw new Error("Turn was canceled before it could start");
     }
-    if (this.runtimeDead) {
-      throw new Error("Pi process exited. Reload agent before sending another message.");
-    }
+    this.requireRuntimeForPrompt();
     if (this.activeTurnId) {
       throw new Error("A Pi turn is already active");
     }
@@ -1832,7 +1836,6 @@ export class PiRpcAgentSession implements AgentSession {
     if (this.closed) throw new Error("Pi session is closed");
     if (this.activeTurnId !== turnId) return { turnId };
     this.activeNoTurnPromptText = payload.text;
-    const shouldProbeForNoTurnPrompt = this.parseSlashCommandInput(payload.text) !== null;
 
     void (async () => {
       try {
@@ -1845,7 +1848,11 @@ export class PiRpcAgentSession implements AgentSession {
             return;
           }
         }
-        const ack = await this.runtimeSession.prompt(payload.text, payload.images);
+        const preflight = { turnId, sawCustomMessage: false };
+        this.promptPreflight = preflight;
+        const ack = await this.runtimeSession.prompt(payload.text, payload.images).finally(() => {
+          if (this.promptPreflight === preflight) this.promptPreflight = null;
+        });
         this.activePromptRequestId = ack.requestId ?? null;
         const correlatedResult = ack.requestId
           ? this.pendingPromptResults.get(ack.requestId)
@@ -1858,7 +1865,13 @@ export class PiRpcAgentSession implements AgentSession {
           await this.completeNoTurnPrompt(turnId);
           return;
         }
-        if (agentInvoked === undefined && shouldProbeForNoTurnPrompt) {
+        // A custom message or a handled acknowledgment can precede a run started by the extension.
+        if (
+          agentInvoked === undefined &&
+          (preflight.sawCustomMessage ||
+            ack.handledByExtension ||
+            this.parseSlashCommandInput(payload.text) !== null)
+        ) {
           await this.completePromptIfHandledWithoutTurn(turnId);
         }
       } catch (error) {
@@ -1971,7 +1984,7 @@ export class PiRpcAgentSession implements AgentSession {
           this.publish(event, firstSubscriber);
         }
       }
-      if (this.runtimeDead && !this.closed) {
+      if (this.runtimeExit !== null && !this.closed) {
         for (const event of this.subagentIndex.terminalizeRunning()) {
           this.publish(event, firstSubscriber);
         }
@@ -1980,6 +1993,10 @@ export class PiRpcAgentSession implements AgentSession {
     return () => {
       this.subscribers.delete(callback);
     };
+  }
+
+  private mcpServerNames(): string[] {
+    return Object.keys(this.config.mcpServers ?? {});
   }
 
   async *streamHistory(): AsyncGenerator<AgentStreamEvent> {
@@ -1992,7 +2009,7 @@ export class PiRpcAgentSession implements AgentSession {
         history.userEntries,
         {},
         // At most eight 2 MiB child files per replay; later cards retain their summaries.
-        createPiExtensionHost(this.logger, undefined, 16 * 1024 * 1024),
+        createPiExtensionHost(this.logger, undefined, 16 * 1024 * 1024, this.mcpServerNames()),
         this.closeController.signal,
       );
       this.lastReply ??= replay.lastReply;
@@ -2044,12 +2061,13 @@ export class PiRpcAgentSession implements AgentSession {
     if (!request) {
       throw new Error(`No pending permission request with id '${requestId}'`);
     }
-    this.pendingExtensionUiRequests.delete(requestId);
 
     const mapped = this.extensionHost.respondToPermission(request, response);
-    for (const reply of mapped?.responses ?? [
+    const replies = mapped?.responses ?? [
       { id: requestId, response: buildExtensionUiResponse(request, response) },
-    ]) {
+    ];
+    this.pendingExtensionUiRequests.delete(requestId);
+    for (const reply of replies) {
       this.runtimeSession.respondToExtensionUiRequest(reply.id, reply.response);
     }
     this.emit({
@@ -2091,7 +2109,11 @@ export class PiRpcAgentSession implements AgentSession {
     if (turnId) {
       this.interruptingTurnId = turnId;
     }
-    void this.runtimeSession.clearQueue().catch((error: unknown) => {
+    // New turns wait behind abortInFlight, so a timeout can retire this process
+    // only while it still owns the interrupted run.
+    let stopping = Boolean(turnId || autonomousInterruption);
+    const canRetire = stopping ? () => stopping : undefined;
+    void this.runtimeSession.clearQueue(canRetire).catch((error: unknown) => {
       // COMPAT(piClearQueueFallback): added in v0.5.0, remove after 2027-03-01 once
       // the pi floor supports clear_queue (added in pi 0.84.4).
       if (!isPiMissingClearQueueRpc(error)) {
@@ -2105,8 +2127,9 @@ export class PiRpcAgentSession implements AgentSession {
     // and returns immediately; mirror that by acknowledging locally now and
     // letting the runtime event stream own the real settle.
     const settledAbort = this.runtimeSession
-      .abort()
+      .abort(canRetire)
       .then(() => {
+        stopping = false;
         if (this.interruptingTurnId === turnId) {
           this.interruptingTurnId = null;
         }
@@ -2135,6 +2158,7 @@ export class PiRpcAgentSession implements AgentSession {
         return undefined;
       })
       .catch((error: unknown) => {
+        stopping = false;
         if (this.interruptingTurnId === turnId) {
           this.interruptingTurnId = null;
         }
@@ -2230,21 +2254,27 @@ export class PiRpcAgentSession implements AgentSession {
     this.activeToolCalls.clear();
   }
 
-  async revertConversation(input: { messageId: string }): Promise<void> {
-    if (this.abortInFlight) {
-      // Rewind reads and navigates the session tree; wait for the dying run to
-      // settle so it cannot race the rewind.
+  async revertConversation(input: { messageId: string }): Promise<ConversationRewindCut> {
+    let targetEntry: PiCapturedEntry;
+    try {
+      this.requireSessionAfterStop();
       await this.abortInFlight;
+      if (this.activeTurnId) {
+        throw new Error("Cannot rewind the Pi conversation while a turn is active");
+      }
+      await this.refreshState().catch(() => undefined);
+      await this.requestEntryCapture("rewind");
+      const entry = this.treeUserEntriesById.get(input.messageId);
+      if (!entry) {
+        throw new Error(
+          `Pi rewind target ${input.messageId} was not found in captured tree entries`,
+        );
+      }
+      targetEntry = entry;
+    } catch (error) {
+      throw RewindNotAppliedError.from(error);
     }
-    if (this.activeTurnId) {
-      throw new Error("Cannot rewind the Pi conversation while a turn is active");
-    }
-    await this.refreshState().catch(() => undefined);
-    await this.requestEntryCapture("rewind");
-    const targetEntry = this.treeUserEntriesById.get(input.messageId);
-    if (!targetEntry) {
-      throw new Error(`Pi rewind target ${input.messageId} was not found in captured tree entries`);
-    }
+    // A failed navigation may still have moved the session, so its error is left unknown.
     await revertPiConversation({
       messageId: input.messageId,
       navigator: {
@@ -2254,6 +2284,7 @@ export class PiRpcAgentSession implements AgentSession {
     this.currentLeafOverrideId = targetEntry.parentId;
     this.activeToolCalls.clear();
     this.lastTodoItem = null;
+    return { kind: "at_target" };
   }
 
   private async runPiTreeExtensionCommand(targetId: string): Promise<unknown> {
@@ -2280,6 +2311,9 @@ export class PiRpcAgentSession implements AgentSession {
       this.interruptingTurn
     )
       return false;
+    // The Pi process exit was observed: getState() would throw "process is closed" on every
+    // idle sweep and the dead runtime would never be collected.
+    if (this.runtimeExit !== null) return true;
     const state = await this.runtimeSession.getState();
     return !state.isStreaming && !state.isCompacting && state.pendingMessageCount === 0;
   }
@@ -2382,6 +2416,19 @@ export class PiRpcAgentSession implements AgentSession {
     return null;
   }
 
+  private requireRuntimeForPrompt(): void {
+    this.requireSessionAfterStop();
+    if (this.runtimeExit === "unexpected") {
+      throw new Error("Pi process exited. Reload agent before sending another message.");
+    }
+  }
+
+  private requireSessionAfterStop(): void {
+    if (this.runtimeExit === "stopped") {
+      throw new StaleProviderSessionError(this.state.sessionId, "after its process was stopped");
+    }
+  }
+
   async setModel(modelId: string | null): Promise<{ model: string | null }> {
     const parsedReference = parseModelReference(modelId);
     if (!parsedReference) {
@@ -2391,6 +2438,7 @@ export class PiRpcAgentSession implements AgentSession {
       throw new Error(`Pi model id must include a provider: ${modelId}`);
     }
 
+    this.requireSessionAfterStop();
     const model = await this.runtimeSession.setModel(parsedReference.provider, parsedReference.id);
     await this.refreshState();
     this.config.model = `${model.provider}/${model.id}`;
@@ -2398,6 +2446,7 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   async setThinkingOption(thinkingOptionId: string | null): Promise<void | AgentProviderNotice> {
+    this.requireSessionAfterStop();
     const requested = normalizePiThinkingOption(thinkingOptionId) ?? DEFAULT_PI_THINKING_LEVEL;
     // Ask the runtime first: Pi clamps unsupported requests itself, so send the
     // requested level verbatim and adopt whatever get_state reports afterwards.
@@ -3061,7 +3110,7 @@ export class PiRpcAgentSession implements AgentSession {
       return;
     }
     if (isProcessExitEvent(event)) {
-      this.handleProcessExit(event.error);
+      this.handleProcessExit(event.error, event.stopTimedOut === true);
       return;
     }
     if (event.type === "command_output") {
@@ -3103,8 +3152,8 @@ export class PiRpcAgentSession implements AgentSession {
     }
   }
 
-  private handleProcessExit(error: string): void {
-    this.runtimeDead = true;
+  private handleProcessExit(error: string, stopped: boolean): void {
+    this.runtimeExit = stopped ? "stopped" : "unexpected";
     // Children are separate OS processes the parent extension kills on shutdown,
     // so a row left running against a dead parent would never resolve. State is
     // kept, not cleared: a restarted runtime republishes from the same ids and
@@ -3129,12 +3178,11 @@ export class PiRpcAgentSession implements AgentSession {
     this.pendingSettledMessages = null;
     this.pendingSteerSubmissions.length = 0;
     this.clearNoTurnBuffers();
-    this.emit({
-      type: "turn_failed",
-      provider: this.provider,
-      turnId,
-      error,
-    });
+    this.emit(
+      stopped
+        ? { type: "turn_canceled", provider: this.provider, turnId, reason: "interrupted" }
+        : { type: "turn_failed", provider: this.provider, turnId, error },
+    );
   }
 
   private shouldDropDyingRunEvent(): boolean {
@@ -3321,17 +3369,20 @@ export class PiRpcAgentSession implements AgentSession {
     }
     if (images.length === 0) return;
     const turnId = this.currentTurnIdForEvent();
-    this.emitAsync(() => this.renderToolResultImages(images, turnId));
+    this.emitAsync(() => this.renderToolResultImages(images, turnId, event.toolCallId));
   }
 
   private async renderToolResultImages(
     images: ProviderImageOutput[],
     turnId: string | undefined,
+    toolCallId: string,
   ): Promise<AgentStreamEvent[]> {
     const events: AgentStreamEvent[] = [];
-    for (const image of images) {
+    for (const [imageIndex, image] of images.entries()) {
       const imageItem = await renderProviderImageOutputAsAssistantMarkdown(image, {
         materialize: materializeProviderImage,
+        toolCallId,
+        imageIndex,
       });
       if (imageItem && !this.closed) {
         events.push({
@@ -3490,11 +3541,12 @@ export class PiRpcAgentSession implements AgentSession {
           ),
         });
       }
-      // A custom message can either be the whole result of an extension command
-      // that never started Pi's agent loop, or a steer delivered inside a live
-      // run. Only the former is terminal; mid-run subagent/shell updates must
-      // remain in the current Paseo turn until agent_settled.
-      if (!this.activeTurnStarted && this.pendingSettlement?.turnId !== turnId) {
+      // An extension can send context from preflight, before Pi answers the prompt. Whether a run
+      // follows is known once Pi answers; startTurn checks then.
+      const preflight = this.promptPreflight;
+      if (preflight && preflight.turnId === turnId) {
+        preflight.sawCustomMessage = true;
+      } else if (!this.activeTurnStarted && this.pendingSettlement?.turnId !== turnId) {
         this.completeTurn(turnId, []);
       }
       return;
@@ -3524,6 +3576,7 @@ export class PiRpcAgentSession implements AgentSession {
       type: "tool_call" as const,
       callId: toolCallId,
       name: mapping?.name ?? resolveToolCallName(toolCall, result),
+      ...(mapping?.mcp ? { mcp: mapping.mcp } : {}),
       detail,
     };
     const item =
@@ -3667,6 +3720,7 @@ export class PiRpcAgentClient implements AgentClient {
         wrap,
         mcpConfigPath: mcpConfigFile?.path,
         extensionPaths: paseoExtension ? [paseoExtension.path] : undefined,
+        extraArgs: resolvePiProjectTrustArgs(launchContext, config),
       });
     } catch (error) {
       mcpConfigFile?.cleanup();
