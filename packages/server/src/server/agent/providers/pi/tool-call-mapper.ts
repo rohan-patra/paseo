@@ -1,7 +1,7 @@
 import { z } from "zod";
 
-import type { ToolCallDetail } from "../../agent-sdk-types.js";
 import { truncateDiffText } from "../tool-call-mapper-utils.js";
+import type { McpToolIdentity, ToolCallDetail } from "../../agent-sdk-types.js";
 import type { ProviderImageOutput } from "../provider-image-output.js";
 import { omitNullArgs } from "../tool-call-args.js";
 
@@ -331,6 +331,35 @@ function toPiImageOutput(block: unknown): ProviderImageOutput | null {
   return { data: parsed.data.data, mimeType: parsed.data.mimeType ?? null };
 }
 
+export interface ResolvePiToolMcpIdentityInput {
+  toolName: string;
+  result?: PiToolResult;
+  extensionMcp?: McpToolIdentity;
+  paseoToolNames?: ReadonlySet<string>;
+}
+
+export function resolvePiToolMcpIdentity(
+  input: ResolvePiToolMcpIdentityInput,
+): McpToolIdentity | undefined {
+  if (input.extensionMcp) {
+    return input.extensionMcp;
+  }
+  const { toolName, result, paseoToolNames } = input;
+  if (result !== undefined && result !== null && typeof result !== "string" && result.details) {
+    if (result.details.server === "paseo" && result.details.tool === toolName) {
+      return { server: "paseo", tool: toolName };
+    }
+    // Reject calls whose result explicitly names another server or tool.
+    if (typeof result.details.server === "string") {
+      return undefined;
+    }
+  }
+  if (paseoToolNames?.has(toolName)) {
+    return { server: "paseo", tool: toolName };
+  }
+  return undefined;
+}
+
 export function extractTextFromToolResult(result: PiToolResult): string | undefined {
   if (typeof result === "string") {
     return result;
@@ -540,7 +569,7 @@ function mapFindToolDetail(args: FindToolInput, result: PiToolResult): ToolCallD
     type: "search",
     query: args.pattern,
     toolName: "search",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }
 
@@ -549,7 +578,7 @@ function mapGrepToolDetail(args: GrepToolInput, result: PiToolResult): ToolCallD
     type: "search",
     query: args.pattern,
     toolName: "grep",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }
 
@@ -557,6 +586,6 @@ function mapLsToolDetail(args: LsToolInput, result: PiToolResult): ToolCallDetai
   return {
     type: "search",
     query: args.path ?? "ls",
-    content: typeof result === "string" ? result : undefined,
+    content: extractTextFromToolResult(result),
   };
 }
