@@ -11,7 +11,7 @@ import type {
  * Pi has no subagent RPC.
  *
  * Subagents are not a Pi core feature — they are an extension (`extensions/subagents`
- * in claude-code-proxy) that launches real `pi` child processes through Bash and
+ * in pi-setup) that launches real `pi` child processes through Bash and
  * tracks them in-process. Pi's RPC command set (verified against pi 0.83.0:
  * `{"type":"get_subagents"}` → `"Unknown command: get_subagents"`) exposes none of
  * it, so a daemon-only bridge can never see a subagent. The only supported channel

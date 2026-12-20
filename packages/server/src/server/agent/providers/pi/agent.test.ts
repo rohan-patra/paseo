@@ -1495,7 +1495,7 @@ describe("PiRpcAgentSession", () => {
       widgetLines: [
         "● Agents — 1 running · 1 completed",
         "├─ ◐ Alpha: inspect auth",
-        "│  claude-code-proxy/gpt-5.6-terra · medium · 1 turn · 00:02",
+        "│  pi-setup/gpt-5.6-terra · medium · 1 turn · 00:02",
         "│  ↳ read: src/auth.ts · 1s",
         "├─ ✓ Beta: run tests",
         "│  model/b · 1 turn · 00:02",
@@ -1567,7 +1567,7 @@ describe("PiRpcAgentSession", () => {
       widgetLines: [
         "Background work",
         "├ ↳ Alpha: inspect auth",
-        "│  claude-code-proxy/gpt-5.6-terra · medium · 1 turn · 00:02",
+        "│  pi-setup/gpt-5.6-terra · medium · 1 turn · 00:02",
         "├ ✓ Beta: run tests",
         "│  model/b · medium · 1 turn · 00:02",
         "└ ❔ Gamma: answer question",
@@ -1610,7 +1610,7 @@ describe("PiRpcAgentSession", () => {
     emitWidget("widget-1", [
       "Background work",
       "\u001b[36m↳\u001b[0m \u001b[1mAlpha\u001b[0m: inspect auth",
-      "  claude-code-proxy/gpt-5.6-terra · medium · 1 turn · 00:02",
+      "  pi-setup/gpt-5.6-terra · medium · 1 turn · 00:02",
       "  ↳ read: src/auth.ts · 1s",
       "↳ Beta: run tests",
       "  model/b · 1 turn · 00:02",
@@ -1619,7 +1619,7 @@ describe("PiRpcAgentSession", () => {
     emitWidget("widget-duplicate", [
       "Background work",
       "↳ Alpha: inspect auth",
-      "  claude-code-proxy/gpt-5.6-terra · medium · 1 turn · 00:02",
+      "  pi-setup/gpt-5.6-terra · medium · 1 turn · 00:02",
       "  ↳ read: src/auth.ts · 1s",
       "↳ Beta: run tests",
       "  model/b · 1 turn · 00:02",
@@ -1743,7 +1743,7 @@ describe("PiRpcAgentSession", () => {
       widgetLines: [
         "Background work",
         "↳ Release-Notes-Gather: collect release notes",
-        "  claude-code-proxy/claude-haiku-4-5 · off · 1 turn · 00:02",
+        "  pi-setup/claude-haiku-4-5 · off · 1 turn · 00:02",
         "  ↳ Thinking · 1s",
       ],
       widgetPlacement: "aboveEditor",
