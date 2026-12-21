@@ -28,6 +28,8 @@ import {
   type AgentPersistenceHandle,
   type AgentPromptInput,
   type AgentProvider,
+  type AgentResumePurpose,
+  resolveResumeSessionConfig,
   type AgentResumeSessionOptions,
   type AgentRunOptions,
   type AgentRunResult,
@@ -100,6 +102,11 @@ import {
   resolveAllowedExtensionUiAnswer,
 } from "./extension-ui-answer.js";
 import { resolveResumeProcessCwd } from "../resume-process-cwd.js";
+import {
+  formatResumeModelId as modelToId,
+  parseResumeModelReference,
+  reconcileResumedModel,
+} from "../resume-model.js";
 import { revertPiConversation } from "./rewind.js";
 import {
   copyPiSessionFileWithCwd,
@@ -273,11 +280,6 @@ interface PiPromptPayload {
   images?: PiImageContent[];
 }
 
-interface PiModelReference {
-  provider?: string;
-  id: string;
-}
-
 interface PiPersistenceMetadata {
   cwd?: string;
   model?: string;
@@ -329,14 +331,6 @@ interface PiRpcAgentSessionOptions {
   extensionTimeoutMs?: number;
   logger: Logger;
   usagePollScheduler?: PiUsagePollScheduler;
-}
-
-interface PiResumeConfig {
-  cwd: string;
-  model?: string;
-  thinkingOptionId?: string;
-  modeId?: string;
-  config: AgentSessionConfig;
 }
 
 interface PiMcpServerConfig {
@@ -467,27 +461,6 @@ async function convertPromptInput(
   return payload;
 }
 
-function parseModelReference(modelId: string | null): PiModelReference | null {
-  if (!modelId) {
-    return null;
-  }
-  if (modelId.includes("/")) {
-    const [provider, ...rest] = modelId.split("/");
-    const id = rest.join("/");
-    if (provider && id) {
-      return { provider, id };
-    }
-  }
-  if (modelId.includes(":")) {
-    const [provider, ...rest] = modelId.split(":");
-    const id = rest.join(":");
-    if (provider && id) {
-      return { provider, id };
-    }
-  }
-  return { id: modelId };
-}
-
 function parsePersistenceMetadata(metadata: AgentMetadata | undefined): PiPersistenceMetadata {
   if (!metadata) {
     return {};
@@ -503,33 +476,6 @@ function parsePersistenceMetadata(metadata: AgentMetadata | undefined): PiPersis
   };
 }
 
-function buildResumeConfig(
-  metadata: PiPersistenceMetadata,
-  overrides: Partial<AgentSessionConfig> | undefined,
-  provider: AgentProvider,
-): PiResumeConfig {
-  const overrideConfig = overrides ?? {};
-  const cwd = overrideConfig.cwd ?? metadata.cwd ?? process.cwd();
-  const model = overrideConfig.model ?? metadata.model;
-  const thinkingOptionId = overrideConfig.thinkingOptionId ?? metadata.thinkingOptionId;
-  const modeId = overrideConfig.modeId ?? metadata.modeId;
-  return {
-    cwd,
-    model,
-    thinkingOptionId,
-    modeId,
-    config: {
-      ...overrideConfig,
-      provider,
-      cwd,
-      model,
-      thinkingOptionId,
-      modeId,
-      systemPrompt: overrideConfig.systemPrompt ?? metadata.systemPrompt,
-    },
-  };
-}
-
 function resolvePiProjectTrustArgs(
   launchContext: AgentLaunchContext | undefined,
   config: AgentSessionConfig,
@@ -540,22 +486,25 @@ function resolvePiProjectTrustArgs(
 }
 
 function buildResumeStartInput(input: {
-  resumeConfig: PiResumeConfig;
+  resumeConfig: AgentSessionConfig;
   processCwd: string;
   sessionFile: string;
   launchContext: AgentLaunchContext | undefined;
   mcpConfigFile: PiTempFile | null;
   paseoExtension: PiTempFile | null;
+  authoritativeConfig?: boolean;
 }): PiStartSessionInput {
   return {
     cwd: input.processCwd,
     env: input.launchContext?.env,
     wrap: input.launchContext?.wrap,
     session: input.sessionFile,
-    thinkingOptionId: normalizePiThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
+    thinkingOptionId:
+      normalizePiThinkingOption(input.resumeConfig.thinkingOptionId) ??
+      (input.authoritativeConfig ? DEFAULT_PI_THINKING_LEVEL : undefined),
     mcpConfigPath: input.mcpConfigFile?.path,
     extensionPaths: input.paseoExtension ? [input.paseoExtension.path] : undefined,
-    extraArgs: resolvePiProjectTrustArgs(input.launchContext, input.resumeConfig.config),
+    extraArgs: resolvePiProjectTrustArgs(input.launchContext, input.resumeConfig),
   };
 }
 
@@ -1064,10 +1013,6 @@ function isPiRequestAbortError(error: unknown): boolean {
   }
 
   return /\brequest was aborted\b|\babort(ed)?\b/i.test(toDiagnosticErrorMessage(error));
-}
-
-function modelToId(model: PiModel | null | undefined): string | null {
-  return model?.provider && model.id ? `${model.provider}/${model.id}` : null;
 }
 
 function piAssistantText(message: Extract<PiAgentMessage, { role: "assistant" }>): string | null {
@@ -2533,7 +2478,7 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   async setModel(modelId: string | null): Promise<{ model: string | null }> {
-    const parsedReference = parseModelReference(modelId);
+    const parsedReference = parseResumeModelReference(modelId);
     if (!parsedReference) {
       return { model: modelToId(this.state.model) };
     }
@@ -3854,6 +3799,23 @@ export class PiRpcAgentClient implements AgentClient {
     }
   }
 
+  private buildDefaultModelProbe(input: {
+    authoritativeConfig: boolean;
+    purpose?: AgentResumePurpose;
+    runtime: PiRuntime;
+    cwd: string;
+    launchContext: AgentLaunchContext | undefined;
+  }) {
+    if (!input.authoritativeConfig || input.purpose === "history") {
+      return undefined;
+    }
+    return {
+      runtime: input.runtime,
+      cwd: input.cwd,
+      launchContext: input.launchContext,
+    };
+  }
+
   async resumeSession(
     handle: AgentPersistenceHandle,
     overrides?: Partial<AgentSessionConfig>,
@@ -3866,18 +3828,23 @@ export class PiRpcAgentClient implements AgentClient {
     }
 
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
-    const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
+    const authoritativeConfig = options?.authoritativeConfig === true;
+    const resumeConfig = resolveResumeSessionConfig({
+      provider: this.provider,
+      metadata: persistenceMetadata,
+      overrides,
+      authoritativeConfig,
+      fallbackCwd: process.cwd(),
+    });
     const processCwd = await resolveResumeProcessCwd(resumeConfig.cwd, options?.purpose);
 
-    const providerOptions = PiProviderOptionsSchema.parse(
-      resumeConfig.config.providerOptions ?? {},
-    );
+    const providerOptions = PiProviderOptionsSchema.parse(resumeConfig.providerOptions ?? {});
     const runtime = this.resolveRuntime(providerOptions.rpcTimeoutMs);
     const mcpEnv = {
       ...this.runtimeSettings?.env,
       ...launchContext?.env,
     };
-    const extraArgs = resolvePiProjectTrustArgs(launchContext, resumeConfig.config);
+    const extraArgs = resolvePiProjectTrustArgs(launchContext, resumeConfig);
     const sessionCopy =
       processCwd !== resumeConfig.cwd ? await createPiSessionCopy(sessionFile, processCwd) : null;
     let started: PiStartedMcpSession;
@@ -3887,8 +3854,8 @@ export class PiRpcAgentClient implements AgentClient {
         mcpEnv,
         wrap: launchContext?.wrap,
         approveProjectResources: Boolean(extraArgs?.length),
-        systemPrompt: composeAgentSystemPrompt(resumeConfig.config),
-        mcpServers: resumeConfig.config.mcpServers,
+        systemPrompt: composeAgentSystemPrompt(resumeConfig),
+        mcpServers: resumeConfig.mcpServers,
         paseoToolsCatalog: launchContext?.paseoTools,
         startRuntimeSession: ({ mcpConfigFile, paseoExtension }) =>
           runtime.startSession(
@@ -3899,6 +3866,7 @@ export class PiRpcAgentClient implements AgentClient {
               launchContext,
               mcpConfigFile,
               paseoExtension,
+              authoritativeConfig,
             }),
           ),
       });
@@ -3911,15 +3879,22 @@ export class PiRpcAgentClient implements AgentClient {
         started.runtimeSession,
         resumeConfig.model,
         started.initialState,
+        this.buildDefaultModelProbe({
+          authoritativeConfig,
+          purpose: options?.purpose,
+          runtime,
+          cwd: processCwd,
+          launchContext,
+        }),
       );
-      return this.initializeSession(started, initialState, {
-        config: {
-          ...resumeConfig.config,
-          model: modelToId(initialState.model) ?? resumeConfig.config.model,
+      return this.createResumedSession({
+        started: {
+          ...started,
+          cleanup: combineCleanup([started.cleanup, sessionCopy?.cleanup]),
         },
+        resumeConfig,
+        initialState,
         persistedSessionFile: sessionCopy ? sessionFile : undefined,
-        paseoToolNames: started.paseoToolNames,
-        cleanup: combineCleanup([started.cleanup, sessionCopy?.cleanup]),
         closeAfterHistory: options?.purpose === "history",
         extensionTimeoutMs: providerOptions.extensionTimeoutMs,
       });
@@ -3930,6 +3905,27 @@ export class PiRpcAgentClient implements AgentClient {
       sessionCopy?.cleanup();
       throw error;
     }
+  }
+
+  private createResumedSession(input: {
+    started: PiStartedMcpSession;
+    resumeConfig: AgentSessionConfig;
+    initialState: PiSessionState;
+    persistedSessionFile: string | undefined;
+    closeAfterHistory: boolean;
+    extensionTimeoutMs: number;
+  }): PiRpcAgentSession {
+    return this.initializeSession(input.started, input.initialState, {
+      config: {
+        ...input.resumeConfig,
+        model: modelToId(input.initialState.model) ?? input.resumeConfig.model,
+      },
+      paseoToolNames: input.started.paseoToolNames,
+      cleanup: input.started.cleanup,
+      persistedSessionFile: input.persistedSessionFile,
+      closeAfterHistory: input.closeAfterHistory,
+      extensionTimeoutMs: input.extensionTimeoutMs,
+    });
   }
 
   private captureStartupSubagents(runtimeSession: PiRuntimeSession) {
@@ -3970,28 +3966,41 @@ export class PiRpcAgentClient implements AgentClient {
     runtimeSession: PiRuntimeSession,
     requestedModel: string | undefined,
     initialState?: PiSessionState,
+    defaultProbe?: {
+      runtime: PiRuntime;
+      cwd: string;
+      launchContext: AgentLaunchContext | undefined;
+    },
   ): Promise<PiSessionState> {
-    const state = initialState ?? (await runtimeSession.getState());
-    const reference = parseModelReference(requestedModel ?? null);
-    if (!reference?.provider) {
-      return state;
+    return reconcileResumedModel({
+      providerLabel: "Pi",
+      runtimeSession,
+      requestedModel,
+      initialState,
+      resolveDefaultModel: defaultProbe ? () => this.findDefaultModel(defaultProbe) : undefined,
+      logger: this.logger,
+    });
+  }
+
+  private async findDefaultModel(input: {
+    runtime: PiRuntime;
+    cwd: string;
+    launchContext: AgentLaunchContext | undefined;
+  }): Promise<string | null> {
+    let probe: PiRuntimeSession | undefined;
+    try {
+      probe = await input.runtime.startSession({
+        cwd: input.cwd,
+        env: input.launchContext?.env,
+        wrap: input.launchContext?.wrap,
+        noSession: true,
+      });
+      return modelToId((await probe.getState()).model);
+    } catch {
+      return null;
+    } finally {
+      await probe?.close().catch(() => undefined);
     }
-    const { provider, id } = reference;
-    const isRequested = (model: PiModel | null | undefined) =>
-      model?.provider === provider && model.id === id;
-    if (isRequested(state.model)) {
-      return state;
-    }
-    const availableModels = await runtimeSession.getAvailableModels();
-    if (!availableModels.some(isRequested)) {
-      this.logger.warn(
-        { requestedModel, sessionModel: modelToId(state.model) },
-        "Pi resumed on the session's model because the requested model is unavailable",
-      );
-      return state;
-    }
-    await runtimeSession.setModel(provider, id);
-    return runtimeSession.getState();
   }
 
   async fetchCatalog(
