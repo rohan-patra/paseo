@@ -3262,3 +3262,65 @@ describe("batched tool-call history hydration", () => {
     expect(live[1]).toBe(first[1]);
   });
 });
+
+describe("thought blocks with a reasoning id", () => {
+  function block(text: string, reasoningId?: string): AgentStreamEventPayload {
+    const item = { type: "reasoning" as const, text, ...(reasoningId ? { reasoningId } : {}) };
+    return { type: "timeline", provider: "pi", turnId: "turn-1", item };
+  }
+
+  /** Applies consecutive live rows, as they arrive over the stream, and lists the thoughts. */
+  function thoughtsAfter(events: AgentStreamEventPayload[]) {
+    let tail: StreamItem[] = [];
+    let head: StreamItem[] = [];
+    for (const [index, event] of events.entries()) {
+      const seq = index + 1;
+      ({ tail, head } = applyStreamEvent({
+        tail,
+        head,
+        event,
+        timestamp: new Date(seq),
+        timelineCursor: { epoch: "epoch-1", seq, anchorSeq: seq },
+      }));
+    }
+    return [...tail, ...head].flatMap((item) => (item.kind === "thought" ? [item.text] : []));
+  }
+
+  it("starts a new thought when the reasoning id changes", () => {
+    expect(thoughtsAfter([block("first", "a"), block(" more", "a"), block("second", "b")])).toEqual(
+      ["first more", "second"],
+    );
+  });
+
+  it("starts a new thought when the earlier one was already settled into the tail", () => {
+    const permission: AgentStreamEventPayload = {
+      type: "permission_resolved",
+      provider: "pi",
+      requestId: "write",
+      resolution: { behavior: "allow" },
+    };
+    const first = applyStreamEvent({
+      tail: [],
+      head: [],
+      event: block("first", "a"),
+      timestamp: new Date(1),
+      timelineCursor: { epoch: "epoch-1", seq: 1, anchorSeq: 1 },
+    });
+    const settled = applyStreamEvent({ ...first, event: permission, timestamp: new Date(2) });
+    const next = applyStreamEvent({
+      ...settled,
+      event: block("second", "b"),
+      timestamp: new Date(3),
+      timelineCursor: { epoch: "epoch-1", seq: 2, anchorSeq: 2 },
+    });
+
+    expect([...next.tail, ...next.head]).toMatchObject([
+      { kind: "thought", text: "first" },
+      { kind: "thought", text: "second" },
+    ]);
+  });
+
+  it("joins rows from providers that send no reasoning id", () => {
+    expect(thoughtsAfter([block("first"), block(" second")])).toEqual(["first second"]);
+  });
+});

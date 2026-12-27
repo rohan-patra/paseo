@@ -1143,6 +1143,8 @@ export interface ThoughtItem {
   text: string;
   timestamp: Date;
   status: ThoughtStatus;
+  /** Names the reasoning block, for providers that send one. */
+  reasoningId?: string;
 }
 
 export type OrchestratorToolCallStatus = "executing" | "completed" | "failed";
@@ -1498,8 +1500,11 @@ function continuesThoughtChunk(
   last: StreamItem | undefined,
   turnId: string | undefined,
   cursor: TimelinePosition | undefined,
+  reasoningId: string | undefined,
 ): last is ThoughtItem {
   if (last?.kind !== "thought" || last.turnId !== turnId) return false;
+  // Another block is another thought; the daemon keeps their rows apart too.
+  if (last.reasoningId !== undefined && last.reasoningId !== reasoningId) return false;
   const previous = last.timelineCursor;
   if (!previous || !cursor) return true;
   // An invisible event (such as an empty todo) still splits daemon reasoning rows.
@@ -1510,18 +1515,21 @@ function findExtendableThoughtIndex(
   state: StreamItem[],
   turnId: string | undefined,
   options: StreamUpdateOptions,
+  reasoningId: string | undefined,
   history?: HistoryIndex,
 ): number {
   if (options.anchored) {
     return findAnchoredRowIndex(state, "thought", options.timelineCursor, history);
   }
   const lastIndex = state.length - 1;
-  return continuesThoughtChunk(state[lastIndex], turnId, options.timelineCursor) ? lastIndex : -1;
+  const last = state[lastIndex];
+  return continuesThoughtChunk(last, turnId, options.timelineCursor, reasoningId) ? lastIndex : -1;
 }
 
 function appendThought(
   state: StreamItem[],
   text: string,
+  reasoningId: string | undefined,
   timestamp: Date,
   turnId: string | undefined,
   options: StreamUpdateOptions,
@@ -1529,7 +1537,7 @@ function appendThought(
 ): StreamItem[] {
   const { timelineCursor } = options;
   const { chunk, hasContent } = normalizeChunk(text);
-  const index = findExtendableThoughtIndex(state, turnId, options, history);
+  const index = findExtendableThoughtIndex(state, turnId, options, reasoningId, history);
   const previous = state[index];
   if (previous?.kind === "thought") {
     const next = [...state];
@@ -1555,6 +1563,7 @@ function appendThought(
     text: chunk,
     timestamp,
     status: "loading",
+    ...(reasoningId ? { reasoningId } : {}),
   };
   return [...state, item];
 }
@@ -2230,7 +2239,15 @@ function reduceTimelineEvent(
         index,
       );
     case "reasoning":
-      return appendThought(state, item.text, timestamp, event.turnId, options, index);
+      return appendThought(
+        state,
+        item.text,
+        item.reasoningId,
+        timestamp,
+        event.turnId,
+        options,
+        index,
+      );
     case "tool_call":
       return reduceTimelineToolCall(state, event, item, timestamp, timelineCursor, index);
     case "todo": {
@@ -2493,6 +2510,11 @@ function getActiveAssistantHeadIndex(head: StreamItem[]): number {
   return -1;
 }
 
+function getIncomingReasoningId(event: AgentStreamEventPayload): string | undefined {
+  if (event.type !== "timeline" || event.item.type !== "reasoning") return undefined;
+  return event.item.reasoningId;
+}
+
 function getTailResumeIndex(params: {
   incomingKind: StreamItem["kind"] | null;
   event: AgentStreamEventPayload;
@@ -2506,7 +2528,7 @@ function getTailResumeIndex(params: {
     // To infer the row, both need a position: nothing else says that a settled thought goes on.
     const canInfer = tail.at(-1)?.timelineCursor && options.timelineCursor;
     if (!options.anchored && !canInfer) return -1;
-    return findExtendableThoughtIndex(tail, event.turnId, options);
+    return findExtendableThoughtIndex(tail, event.turnId, options, getIncomingReasoningId(event));
   }
   if (incomingKind !== "assistant_message") return -1;
   const messageId = getIncomingAssistantMessageId(event);
@@ -2584,8 +2606,10 @@ function shouldFlushHead(input: {
     return true;
   }
 
-  if (incomingKind === "thought" && event.type === "timeline") {
-    return lastStreamable.turnId !== event.turnId;
+  if (lastStreamable.kind === "thought" && event.type === "timeline") {
+    const { reasoningId } = lastStreamable;
+    const otherBlock = reasoningId !== undefined && reasoningId !== getIncomingReasoningId(event);
+    return otherBlock || lastStreamable.turnId !== event.turnId;
   }
   if (incomingKind === "assistant_message" && event.type === "timeline") {
     return !continuesReply(lastStreamable, getIncomingAssistantMessageId(event), event.turnId);
