@@ -1,9 +1,7 @@
-import { z } from "zod";
-
 import { truncateDiffText } from "../tool-call-mapper-utils.js";
+import { isRecord } from "./record.js";
 import type { McpToolIdentity, ToolCallDetail } from "../../agent-sdk-types.js";
 import type { ProviderImageOutput } from "../provider-image-output.js";
-import { omitNullArgs } from "../tool-call-args.js";
 
 interface BashToolInput {
   command: string;
@@ -72,12 +70,6 @@ interface PiToolResultTextContent {
   type: "text";
   text: string;
 }
-
-const PiToolResultImageContentSchema = z.object({
-  type: z.literal("image"),
-  data: z.string().min(1),
-  mimeType: z.string().optional(),
-});
 
 interface PiToolResultUnknownContent {
   type: string;
@@ -149,53 +141,69 @@ interface ToolCallOutputSummary {
   exitCode?: number | null;
 }
 
-const PiToolResultTextContentSchema = z.object({
-  type: z.literal("text"),
-  text: z.string(),
-});
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
 
-const PiToolResultUnknownContentSchema = z
-  .object({
-    type: z.string(),
-  })
-  .passthrough();
+function hasExtraTextBlockKeys(block: Record<string, unknown>): boolean {
+  for (const key in block) {
+    if (key !== "type" && key !== "text") {
+      return true;
+    }
+  }
+  return false;
+}
 
-const PiToolResultContentSchema = z.union([
-  PiToolResultTextContentSchema,
-  PiToolResultUnknownContentSchema,
-]);
+function copyOptional<T, K extends keyof T & string>(
+  raw: Record<string, unknown>,
+  out: T,
+  key: K,
+  valid: (value: unknown) => value is T[K],
+): boolean {
+  const value = raw[key];
+  if (value === null || !(key in raw)) return true;
+  if (!valid(value)) return false;
+  out[key] = value;
+  return true;
+}
+function optionalNumber(value: unknown): value is number | undefined {
+  return value === undefined || isFiniteNumber(value);
+}
+function optionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+function optionalBoolean(value: unknown): value is boolean | undefined {
+  return value === undefined || typeof value === "boolean";
+}
 
-const PiToolResultDetailsSchema = z
-  .object({
-    diff: z.string().optional(),
-    patch: z.string().optional(),
-    oldContent: z.string().optional(),
-  })
-  .passthrough();
+function parseBashToolArgs(rawArgs: unknown): BashToolInput | null {
+  if (!isRecord(rawArgs) || typeof rawArgs.command !== "string") return null;
+  const out: BashToolInput = { command: rawArgs.command };
+  return copyOptional(rawArgs, out, "timeout", optionalNumber) ? out : null;
+}
 
-const XdevExecuteDetailsSchema = z.object({
-  tool: z.string().trim().min(1),
-  mode: z.literal("execute"),
-  args: z.unknown().optional(),
-  inner: z.unknown().optional(),
-});
+function parseXdevExecuteDetails(
+  value: unknown,
+): { tool: string; args?: unknown; inner?: unknown } | null {
+  if (!isRecord(value) || value.mode !== "execute") return null;
+  const tool = readNonEmptyString(value.tool);
+  return tool ? { tool, args: value.args, inner: value.inner } : null;
+}
 
-const PiToolResultObjectSchema = z
-  .object({
-    output: z.string().optional(),
-    stdout: z.string().optional(),
-    text: z.string().optional(),
-    content: z.array(PiToolResultContentSchema).optional(),
-    exitCode: z.number().optional(),
-    code: z.number().optional(),
-    details: PiToolResultDetailsSchema.optional(),
-  })
-  .passthrough();
+function parseReadToolArgs(rawArgs: unknown): ReadToolInput | null {
+  if (!isRecord(rawArgs) || typeof rawArgs.path !== "string") return null;
+  const out: ReadToolInput = { path: rawArgs.path };
+  if (!copyOptional(rawArgs, out, "offset", optionalNumber)) return null;
+  if (!copyOptional(rawArgs, out, "limit", optionalNumber)) return null;
+  return out;
+}
 
-const PiToolResultSchema = z.union([z.string(), PiToolResultObjectSchema, z.null()]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function parseWriteToolArgs(rawArgs: unknown): WriteToolInput | null {
+  if (!isRecord(rawArgs)) return null;
+  const path = rawArgs.path;
+  const content = rawArgs.content;
+  if (typeof path !== "string" || typeof content !== "string") return null;
+  return { path, content };
 }
 
 function readNonEmptyString(value: unknown): string | undefined {
@@ -204,73 +212,88 @@ function readNonEmptyString(value: unknown): string | undefined {
 
 export function resolveToolCallName(toolCall: PiTrackedToolCall, result?: PiToolResult): string {
   if (toolCall.kind === "write" && result && typeof result !== "string") {
-    const xdev = XdevExecuteDetailsSchema.safeParse(result.details?.xdev);
-    if (xdev.success) return xdev.data.tool;
+    const xdev = parseXdevExecuteDetails(result.details?.xdev);
+    if (xdev) return xdev.tool;
   }
   return toolCall.toolName;
 }
 
-const BashToolInputSchema: z.ZodType<BashToolInput> = z.object({
-  command: z.string(),
-  timeout: z.number().optional(),
-});
+function parseFindToolArgs(rawArgs: unknown): FindToolInput | null {
+  if (!isRecord(rawArgs) || typeof rawArgs.pattern !== "string") return null;
+  const out: FindToolInput = { pattern: rawArgs.pattern };
+  if (!copyOptional(rawArgs, out, "path", optionalString)) return null;
+  if (!copyOptional(rawArgs, out, "limit", optionalNumber)) return null;
+  return out;
+}
 
-const ReadToolInputSchema: z.ZodType<ReadToolInput> = z.object({
-  path: z.string(),
-  offset: z.number().optional(),
-  limit: z.number().optional(),
-});
+function parseGrepToolArgs(rawArgs: unknown): GrepToolInput | null {
+  if (!isRecord(rawArgs) || typeof rawArgs.pattern !== "string") return null;
+  const out: GrepToolInput = { pattern: rawArgs.pattern };
+  if (!copyOptional(rawArgs, out, "path", optionalString)) return null;
+  if (!copyOptional(rawArgs, out, "glob", optionalString)) return null;
+  if (!copyOptional(rawArgs, out, "ignoreCase", optionalBoolean)) return null;
+  if (!copyOptional(rawArgs, out, "literal", optionalBoolean)) return null;
+  if (!copyOptional(rawArgs, out, "context", optionalNumber)) return null;
+  if (!copyOptional(rawArgs, out, "limit", optionalNumber)) return null;
+  return out;
+}
 
-const EditToolInputSchema: z.ZodType<EditToolInput> = z.object({
-  path: z.string(),
-  edits: z.array(
-    z.object({
-      oldText: z.string(),
-      newText: z.string(),
-    }),
-  ),
-});
+function parseLsToolArgs(rawArgs: unknown): LsToolInput | null {
+  if (!isRecord(rawArgs)) return null;
+  const out: LsToolInput = {};
+  if (!copyOptional(rawArgs, out, "path", optionalString)) return null;
+  if (!copyOptional(rawArgs, out, "limit", optionalNumber)) return null;
+  return out;
+}
 
-const LegacyEditToolInputSchema = z.object({
-  path: z.string(),
-  old_string: z.string().optional(),
-  oldString: z.string().optional(),
-  new_string: z.string().optional(),
-  newString: z.string().optional(),
-});
+function parsePiToolResultContent(rawContent: unknown): PiToolResultContent[] | null {
+  if (!Array.isArray(rawContent)) return null;
+  let normalizedContent: PiToolResultContent[] | undefined;
+  for (let i = 0; i < rawContent.length; i += 1) {
+    const block = rawContent[i];
+    if (!isRecord(block) || typeof block.type !== "string") return null;
+    if (block.type === "text" && typeof block.text === "string" && hasExtraTextBlockKeys(block)) {
+      normalizedContent ??= rawContent.slice(0, i) as PiToolResultContent[];
+      normalizedContent.push({ type: "text", text: block.text });
+    } else if (normalizedContent) {
+      normalizedContent.push(block as unknown as PiToolResultContent);
+    }
+  }
+  return normalizedContent ?? (rawContent as PiToolResultContent[]);
+}
 
-const WriteToolInputSchema: z.ZodType<WriteToolInput> = z.object({
-  path: z.string(),
-  content: z.string(),
-});
-
-const FindToolInputSchema: z.ZodType<FindToolInput> = z.object({
-  pattern: z.string(),
-  path: z.string().optional(),
-  limit: z.number().optional(),
-});
-
-const GrepToolInputSchema: z.ZodType<GrepToolInput> = z.object({
-  pattern: z.string(),
-  path: z.string().optional(),
-  glob: z.string().optional(),
-  ignoreCase: z.boolean().optional(),
-  literal: z.boolean().optional(),
-  context: z.number().optional(),
-  limit: z.number().optional(),
-});
-
-const LsToolInputSchema: z.ZodType<LsToolInput> = z.object({
-  path: z.string().optional(),
-  limit: z.number().optional(),
-});
+function isValidPiToolResultDetails(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return [value.diff, value.patch, value.oldContent].every(optionalString);
+}
 
 export function parseToolResult(rawResult: unknown): PiToolResult {
-  const parsed = PiToolResultSchema.safeParse(rawResult);
-  if (parsed.success) {
-    return parsed.data;
+  if (rawResult === null || typeof rawResult === "string") {
+    return rawResult;
   }
-  return null;
+  if (!isRecord(rawResult)) {
+    return null;
+  }
+
+  if (rawResult.output !== undefined && typeof rawResult.output !== "string") return null;
+  if (rawResult.stdout !== undefined && typeof rawResult.stdout !== "string") return null;
+  if (rawResult.text !== undefined && typeof rawResult.text !== "string") return null;
+  if (rawResult.exitCode !== undefined && !isFiniteNumber(rawResult.exitCode)) return null;
+  if (rawResult.code !== undefined && !isFiniteNumber(rawResult.code)) return null;
+  if (rawResult.details !== undefined && !isValidPiToolResultDetails(rawResult.details)) {
+    return null;
+  }
+
+  const rawContent = rawResult.content;
+  if (rawContent !== undefined) {
+    const content = parsePiToolResultContent(rawContent);
+    if (!content) return null;
+    if (content !== rawContent) {
+      return { ...rawResult, content } as PiToolResultObject;
+    }
+  }
+
+  return rawResult as PiToolResultObject;
 }
 
 // Pi returns images inside tool-result content as base64 blocks. Left in place they reach the
@@ -284,31 +307,38 @@ export function splitPiToolResultImages(result: PiToolResult): {
   if (!result || typeof result === "string" || !result.content) {
     return { images: [], result };
   }
-  const images: ProviderImageOutput[] = [];
-  let replaced = false;
-  const content = result.content.map((block) => {
+  const content = result.content;
+  let images: ProviderImageOutput[] | undefined;
+  let nextContent: PiToolResultContent[] | undefined;
+  for (let i = 0; i < content.length; i += 1) {
+    const block = content[i];
     const image = toPiImageOutput(block);
     if (image) {
-      images.push(image);
-      replaced = true;
-      return { type: "text", text: "[image]" } satisfies PiToolResultTextContent;
+      if (!images) {
+        images = [image];
+        nextContent = content.slice(0, i);
+      } else {
+        images.push(image);
+      }
+      nextContent!.push({ type: "text", text: "[image]" });
+    } else if (nextContent) {
+      nextContent.push(block);
     }
-    return block;
-  });
-  if (!replaced) {
+  }
+  if (!images || !nextContent) {
     return { images: [], result };
   }
   return {
     images,
     result: {
       ...result,
-      content,
+      content: nextContent,
       ...(result.structuredContent === undefined
         ? {}
         : { structuredContent: withoutImageData(result.structuredContent) }),
       ...(result.details === undefined
         ? {}
-        : { details: PiToolResultDetailsSchema.parse(withoutImageData(result.details)) }),
+        : { details: withoutImageData(result.details) as PiToolResultDetails }),
     },
   };
 }
@@ -317,18 +347,21 @@ function withoutImageData(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withoutImageData);
   if (value === null || typeof value !== "object") return value;
   const image = toPiImageOutput(value);
-  return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [
-      key,
-      image && key === "data" ? "[image]" : withoutImageData(child),
-    ]),
-  );
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    out[key] = image && key === "data" ? "[image]" : withoutImageData(child);
+  }
+  return out;
 }
 
 function toPiImageOutput(block: unknown): ProviderImageOutput | null {
-  const parsed = PiToolResultImageContentSchema.safeParse(block);
-  if (!parsed.success) return null;
-  return { data: parsed.data.data, mimeType: parsed.data.mimeType ?? null };
+  if (!isRecord(block)) return null;
+  if (block.type !== "image") return null;
+  const data = block.data;
+  if (typeof data !== "string" || data.length === 0) return null;
+  const mimeType = block.mimeType;
+  if (mimeType !== undefined && typeof mimeType !== "string") return null;
+  return { data, mimeType: mimeType ?? null };
 }
 
 export interface ResolvePiToolMcpIdentityInput {
@@ -387,14 +420,38 @@ export function extractTextFromToolResult(result: PiToolResult): string | undefi
 }
 
 export function parseToolArgs(toolName: string, rawArgs: unknown): PiTrackedToolCall {
-  if (toolName === "edit") {
-    return parseEditToolArgs(rawArgs);
-  }
-  const schema = SIMPLE_TOOL_SCHEMAS[toolName as SimpleToolKind];
-  if (schema) {
-    const parsed = schema.safeParse(omitNullArgs(rawArgs));
-    if (parsed.success) {
-      return { kind: toolName as SimpleToolKind, toolName, args: parsed.data } as PiTrackedToolCall;
+  switch (toolName) {
+    case "edit":
+      return parseEditToolArgs(rawArgs);
+    case "bash": {
+      const args = parseBashToolArgs(rawArgs);
+      if (args) return { kind: "bash", toolName: "bash", args };
+      break;
+    }
+    case "read": {
+      const args = parseReadToolArgs(rawArgs);
+      if (args) return { kind: "read", toolName: "read", args };
+      break;
+    }
+    case "write": {
+      const args = parseWriteToolArgs(rawArgs);
+      if (args) return { kind: "write", toolName: "write", args };
+      break;
+    }
+    case "find": {
+      const args = parseFindToolArgs(rawArgs);
+      if (args) return { kind: "find", toolName: "find", args };
+      break;
+    }
+    case "grep": {
+      const args = parseGrepToolArgs(rawArgs);
+      if (args) return { kind: "grep", toolName: "grep", args };
+      break;
+    }
+    case "ls": {
+      const args = parseLsToolArgs(rawArgs);
+      if (args) return { kind: "ls", toolName: "ls", args };
+      break;
     }
   }
   return { kind: "unknown", toolName, args: rawArgs ?? null };
@@ -447,14 +504,14 @@ export function mapToolDetail(toolCall: PiTrackedToolCall, result?: PiToolResult
 
 function mapWriteToolDetail(args: WriteToolInput, result: PiToolResult): ToolCallDetail {
   if (result && typeof result !== "string" && result.details && "xdev" in result.details) {
-    const xdev = XdevExecuteDetailsSchema.safeParse(result.details.xdev);
-    if (xdev.success) {
+    const xdev = parseXdevExecuteDetails(result.details.xdev);
+    if (xdev) {
       return {
         type: "unknown",
-        input: xdev.data.args ?? null,
+        input: xdev.args ?? null,
         output: {
           ...result,
-          details: xdev.data.inner ?? null,
+          details: xdev.inner ?? null,
         },
       };
     }
@@ -522,28 +579,55 @@ function resolveToolCallOutput(result: PiToolResult): ToolCallOutputSummary {
   return summary;
 }
 
+function parseStrictEditToolArgs(rawArgs: unknown): EditToolInput | null {
+  if (!isRecord(rawArgs) || typeof rawArgs.path !== "string" || !Array.isArray(rawArgs.edits)) {
+    return null;
+  }
+  const rawEdits = rawArgs.edits;
+  const edits: EditToolInput["edits"] = [];
+  for (let i = 0; i < rawEdits.length; i += 1) {
+    const item = rawEdits[i];
+    if (!isRecord(item) || typeof item.oldText !== "string" || typeof item.newText !== "string") {
+      return null;
+    }
+    edits.push({ oldText: item.oldText, newText: item.newText });
+  }
+  return { path: rawArgs.path, edits };
+}
+
 function normalizeLegacyEditArgs(rawArgs: unknown): EditToolInput | null {
-  const parsed = LegacyEditToolInputSchema.safeParse(rawArgs);
-  if (!parsed.success) {
+  if (!isRecord(rawArgs) || typeof rawArgs.path !== "string") {
+    return null;
+  }
+  const oldSnake = rawArgs.old_string;
+  const oldCamel = rawArgs.oldString;
+  const newSnake = rawArgs.new_string;
+  const newCamel = rawArgs.newString;
+  if (
+    (oldSnake !== undefined && typeof oldSnake !== "string") ||
+    (oldCamel !== undefined && typeof oldCamel !== "string") ||
+    (newSnake !== undefined && typeof newSnake !== "string") ||
+    (newCamel !== undefined && typeof newCamel !== "string")
+  ) {
     return null;
   }
 
-  const oldText = parsed.data.old_string ?? parsed.data.oldString;
-  const newText = parsed.data.new_string ?? parsed.data.newString;
+  const oldText = oldSnake ?? oldCamel;
+  const newText = newSnake ?? newCamel;
   if (!oldText || newText === undefined) {
     return null;
   }
 
   return {
-    path: parsed.data.path,
+    path: rawArgs.path,
     edits: [{ oldText, newText }],
   };
 }
 
 function parseEditToolArgs(rawArgs: unknown): PiTrackedToolCall {
-  const parsed = EditToolInputSchema.safeParse(rawArgs);
-  if (parsed.success) {
-    return { kind: "edit", toolName: "edit", args: parsed.data };
+  const parsed = parseStrictEditToolArgs(rawArgs);
+  if (parsed) {
+    return { kind: "edit", toolName: "edit", args: parsed };
   }
   const legacyArgs = normalizeLegacyEditArgs(rawArgs);
   if (legacyArgs) {
@@ -551,18 +635,6 @@ function parseEditToolArgs(rawArgs: unknown): PiTrackedToolCall {
   }
   return { kind: "unknown", toolName: "edit", args: rawArgs ?? null };
 }
-
-type SimpleToolKind = "bash" | "read" | "write" | "find" | "grep" | "ls";
-const SIMPLE_TOOL_SCHEMAS: {
-  [K in SimpleToolKind]: { safeParse: (data: unknown) => { success: boolean; data?: unknown } };
-} = {
-  bash: BashToolInputSchema,
-  read: ReadToolInputSchema,
-  write: WriteToolInputSchema,
-  find: FindToolInputSchema,
-  grep: GrepToolInputSchema,
-  ls: LsToolInputSchema,
-};
 
 function mapFindToolDetail(args: FindToolInput, result: PiToolResult): ToolCallDetail {
   return {

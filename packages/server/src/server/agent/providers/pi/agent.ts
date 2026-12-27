@@ -1671,12 +1671,23 @@ function createRuntime(
   });
 }
 
+interface ActivePiToolCall {
+  callId: string;
+  /** The call whose timeline row covers this one: itself, or the outermost call that led to it. */
+  rowCallId: string;
+  toolCall: PiTrackedToolCall;
+}
+
+function isNested(call: ActivePiToolCall): boolean {
+  return call.rowCallId !== call.callId;
+}
+
 export class PiRpcAgentSession implements AgentSession {
   readonly provider: AgentProvider;
   readonly capabilities: AgentCapabilityFlags;
 
   private readonly subscribers = new Set<(event: AgentStreamEvent) => void>();
-  private readonly activeToolCalls = new Map<string, PiTrackedToolCall>();
+  private readonly activeToolCalls = new Map<string, ActivePiToolCall>();
   private lastTodoItem: Extract<AgentTimelineItem, { type: "todo" }> | null = null;
   private readonly subagentIndex = new PiSubagentIndex();
   private startupSubagents: PiStartupSubagentUpdates | null;
@@ -2290,7 +2301,7 @@ export class PiRpcAgentSession implements AgentSession {
    * answer later dialogs from the abandoned question's state.
    */
   private abandonActiveToolCalls(): void {
-    for (const [callId, toolCall] of this.activeToolCalls) {
+    for (const [callId, { toolCall }] of this.activeToolCalls) {
       this.extensionHost.onToolEnd({
         callId,
         toolName: toolCall.toolName,
@@ -3288,14 +3299,15 @@ export class PiRpcAgentSession implements AgentSession {
       case "tool_execution_start": {
         this.flushActiveAssistantContent(turnId);
         this.turnMeter.toolStarted(event.toolCallId, Date.now());
-        const toolCall = parseToolArgs(event.toolName, event.args);
-        this.activeToolCalls.set(event.toolCallId, toolCall);
-        this.noteSubagentLaunch(event.toolCallId, toolCall);
+        const call = this.openToolCall(event, event.args);
+        this.activeToolCalls.set(event.toolCallId, call);
+        // A launch made from inside a script links to the script's row, the only one rendered.
+        this.noteSubagentLaunch(call.rowCallId, call.toolCall);
         const request = this.extensionHost.onToolStart(
           {
             callId: event.toolCallId,
             toolName: event.toolName,
-            args: toolCall.args,
+            args: call.toolCall.args,
             status: "running",
             result: null,
           },
@@ -3310,20 +3322,20 @@ export class PiRpcAgentSession implements AgentSession {
             turnId: this.currentTurnIdForEvent(),
           });
         }
-        if (!mapPiTodoWrite(event.toolName, toolCall.args)) {
-          this.emitToolCallEvent(event.toolCallId, toolCall, "running", null);
+        if (!mapPiTodoWrite(event.toolName, call.toolCall.args)) {
+          this.emitToolCallEvent(call, "running", null);
         }
         return;
       }
       case "tool_execution_update": {
-        const toolCall = this.activeToolCalls.get(event.toolCallId);
-        if (!toolCall) {
+        const call = this.activeToolCalls.get(event.toolCallId);
+        if (!call) {
           return;
         }
 
-        if (!mapPiTodoWrite(toolCall.toolName, toolCall.args)) {
+        if (!mapPiTodoWrite(call.toolCall.toolName, call.toolCall.args)) {
           const partialResult = parseToolResult(event.partialResult);
-          this.emitToolCallEvent(event.toolCallId, toolCall, "running", partialResult);
+          this.emitToolCallEvent(call, "running", partialResult);
         }
         return;
       }
@@ -3394,8 +3406,8 @@ export class PiRpcAgentSession implements AgentSession {
   private handleToolExecutionEnd(
     event: Extract<PiAgentSessionEvent, { type: "tool_execution_end" }>,
   ): void {
-    const toolCall =
-      this.activeToolCalls.get(event.toolCallId) ?? parseToolArgs(event.toolName, null);
+    const call = this.activeToolCalls.get(event.toolCallId) ?? this.openToolCall(event, null);
+    const { toolCall } = call;
     this.activeToolCalls.delete(event.toolCallId);
 
     // Pull image blocks out of the result so base64 never reaches the tool output, then render
@@ -3414,9 +3426,9 @@ export class PiRpcAgentSession implements AgentSession {
     if (todo) {
       this.emitTodoItem(todo);
     } else {
-      this.emitToolCallEvent(event.toolCallId, toolCall, status, result);
+      this.emitToolCallEvent(call, status, result);
     }
-    if (images.length === 0) return;
+    if (images.length === 0 || isNested(call)) return;
     const turnId = this.currentTurnIdForEvent();
     this.emitAsync(() => this.renderToolResultImages(images, turnId, event.toolCallId));
   }
@@ -3602,15 +3614,31 @@ export class PiRpcAgentSession implements AgentSession {
     }
   }
 
+  private openToolCall(
+    event: { toolCallId: string; toolName: string; parentToolCallId?: string },
+    args: unknown,
+  ): ActivePiToolCall {
+    const parentId = event.parentToolCallId;
+    return {
+      callId: event.toolCallId,
+      // A nested call can make calls of its own; they all belong to the outermost one's row.
+      rowCallId: parentId
+        ? (this.activeToolCalls.get(parentId)?.rowCallId ?? parentId)
+        : event.toolCallId,
+      toolCall: parseToolArgs(event.toolName, args),
+    };
+  }
+
   private emitToolCallEvent(
-    toolCallId: string,
-    toolCall: PiTrackedToolCall,
+    call: ActivePiToolCall,
     status: "running" | "completed" | "failed",
     result: PiToolResult,
   ): boolean {
+    const { toolCall } = call;
     const turnId = this.currentTurnIdForEvent();
     const mapping = this.extensionHost.mapToolCall({
-      callId: toolCallId,
+      callId: call.callId,
+      rowCallId: call.rowCallId,
       toolName: toolCall.toolName,
       args: toolCall.args,
       status,
@@ -3620,6 +3648,15 @@ export class PiRpcAgentSession implements AgentSession {
     if (!detail) {
       return false;
     }
+    if (isNested(call)) {
+      // A row of its own would vanish when Pi's session is imported, and a loop would add
+      // thousands of them.
+      if (status === "completed" && detail.type === "shell") {
+        this.emit({ type: "command_finished", provider: this.provider, command: detail.command });
+      }
+      this.emitExtensionOutput(mapping, turnId);
+      return true;
+    }
     const mcp = resolvePiToolMcpIdentity({
       toolName: toolCall.toolName,
       result,
@@ -3628,15 +3665,15 @@ export class PiRpcAgentSession implements AgentSession {
     });
     const baseItem = {
       type: "tool_call" as const,
-      callId: toolCallId,
+      callId: call.callId,
       name: mapping?.name ?? resolveToolCallName(toolCall, result),
       ...(mcp ? { mcp } : {}),
       detail,
     };
     let item: AgentTimelineItem;
     if (status === "failed") {
-      let error = result;
-      if (detail.type === "search") {
+      let error = mapping?.error ?? result;
+      if (!mapping?.error && detail.type === "search") {
         error = extractTextFromToolResult(result) ?? result;
       }
       item = { ...baseItem, status, error, detail: failedToolDetail(detail, error) };

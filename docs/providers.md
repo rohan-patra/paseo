@@ -148,6 +148,8 @@ Pi is a process-backed provider. Paseo requires the user to have the `pi` binary
 
 Pi extension adapters live under `packages/server/src/server/agent/providers/pi/extensions/<extension>/`. Each adapter turns Pi RPC facts into Paseo tool, timeline, subagent, or question mappings through the [extension contract](../packages/server/src/server/agent/providers/pi/extensions/contract.ts). To add one, create its directory, add one entry to `extensions/registry.ts`, and test it with fixtures captured from the real extension in Pi that record package, version, source commit, Pi version, and capture date. `agent.ts`, `history-mapper.ts`, and `tool-call-mapper.ts` never name an extension.
 
+A Pi tool can call other tools, as `codemode` scripts do. Pi announces those calls live with `parentToolCallId` and never saves them as messages, so they get no timeline row of their own: a row would disappear on import, and a script loop would store thousands. The parent's row must describe them. Extension adapters still see every nested call, which keeps questions, todos and subagents working, and a nested shell command emits `command_finished` so the daemon still refreshes workspace state after a push or a new pull request.
+
 ### Pi turn identity requirement
 
 Paseo treats Pi `agent_end` followed by `agent_settled` as terminal lifecycle authority. **Current Pi RPC does not support `runId`; Paseo does not depend on it or claim stale-run proof today.** Events remain causally ordered under existing protocol.
