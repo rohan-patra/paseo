@@ -60,9 +60,10 @@ interface PiToolResultObject {
 }
 
 interface PiToolResultDetails {
-  diff?: string;
-  patch?: string;
-  oldContent?: string;
+  /** Edit and write tools put text here. Other tools are free to use these names for anything. */
+  diff?: unknown;
+  patch?: unknown;
+  oldContent?: unknown;
   [key: string]: unknown;
 }
 
@@ -262,11 +263,6 @@ function parsePiToolResultContent(rawContent: unknown): PiToolResultContent[] | 
   return normalizedContent ?? (rawContent as PiToolResultContent[]);
 }
 
-function isValidPiToolResultDetails(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  return [value.diff, value.patch, value.oldContent].every(optionalString);
-}
-
 export function parseToolResult(rawResult: unknown): PiToolResult {
   if (rawResult === null || typeof rawResult === "string") {
     return rawResult;
@@ -280,8 +276,10 @@ export function parseToolResult(rawResult: unknown): PiToolResult {
   if (rawResult.text !== undefined && typeof rawResult.text !== "string") return null;
   if (rawResult.exitCode !== undefined && !isFiniteNumber(rawResult.exitCode)) return null;
   if (rawResult.code !== undefined && !isFiniteNumber(rawResult.code)) return null;
-  if (rawResult.details !== undefined && !isValidPiToolResultDetails(rawResult.details)) {
-    return null;
+  // `details` belongs to the tool. Anything but an object holds nothing to read here.
+  if (rawResult.details !== undefined && !isRecord(rawResult.details)) {
+    const { details: _ignored, ...rest } = rawResult;
+    return parseToolResult(rest);
   }
 
   const rawContent = rawResult.content;
@@ -523,7 +521,8 @@ function mapWriteToolDetail(args: WriteToolInput, result: PiToolResult): ToolCal
     };
   }
 
-  const oldContent = result && typeof result !== "string" ? result.details?.oldContent : undefined;
+  const original = result && typeof result !== "string" ? result.details?.oldContent : undefined;
+  const oldContent = typeof original === "string" ? original : undefined;
   const unifiedDiff = resultPatch(result);
   if (oldContent !== undefined || unifiedDiff) {
     return {
@@ -544,7 +543,8 @@ function mapWriteToolDetail(args: WriteToolInput, result: PiToolResult): ToolCal
 
 function resultPatch(result: PiToolResult): string | undefined {
   if (!result || typeof result === "string") return undefined;
-  return truncateDiffText(result.details?.patch ?? result.details?.diff);
+  const { patch, diff } = result.details ?? {};
+  return truncateDiffText([patch, diff].find((text): text is string => typeof text === "string"));
 }
 
 function mapUnknownToolDetail(toolCall: PiUnknownToolCall, result: PiToolResult): ToolCallDetail {

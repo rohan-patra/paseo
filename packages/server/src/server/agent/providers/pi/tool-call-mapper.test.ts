@@ -69,6 +69,48 @@ describe("Pi tool call mapper", () => {
     );
   });
 
+  test("keeps a result whose patch and original file are not text", () => {
+    const details = { patch: { hunks: [] }, oldContent: null };
+    const result = parseToolResult({ content: [{ type: "text", text: "Done" }], details });
+
+    expect(mapToolDetail(parseToolArgs("deploy", { target: "a" }), result)).toEqual({
+      type: "unknown",
+      input: { target: "a" },
+      output: result,
+    });
+    expect(extractTextFromToolResult(result)).toBe("Done");
+    expect(mapToolDetail(parseToolArgs("write", { path: "a", content: "b" }), result)).toEqual({
+      type: "write",
+      filePath: "a",
+      content: "b",
+    });
+  });
+
+  test("keeps a result whose diff is not text", () => {
+    const result = parseToolResult({
+      content: [{ type: "text", text: "Done" }],
+      details: { diff: { hunks: [] } },
+    });
+
+    expect(extractTextFromToolResult(result)).toBe("Done");
+    const toolCall = parseToolArgs("edit", { path: "a", old_string: "x", new_string: "y" });
+    expect(mapToolDetail(toolCall, result)).toMatchObject({ unifiedDiff: undefined });
+  });
+
+  test.each([null, "raw log", [1]])("keeps a result whose details are %j", (details) => {
+    const result = parseToolResult({ content: [{ type: "text", text: "Done" }], details });
+
+    expect(extractTextFromToolResult(result)).toBe("Done");
+    expect(mapToolDetail(parseToolArgs("deploy", {}), result)).toMatchObject({ type: "unknown" });
+  });
+
+  test("uses the display diff when the patch is not text", () => {
+    const toolCall = parseToolArgs("edit", { path: "a", old_string: "x", new_string: "y" });
+    const result = parseToolResult({ details: { patch: { hunks: [] }, diff: "-x\n+y" } });
+
+    expect(mapToolDetail(toolCall, result)).toMatchObject({ unifiedDiff: "-x\n+y" });
+  });
+
   test("preserves ordinary writes as write details", () => {
     const toolCall = parseToolArgs("write", { path: "notes.txt", content: "unchanged\n" });
 
@@ -490,7 +532,7 @@ describe("Pi tool call mapper edge cases", () => {
     });
     expect(parseToolResult({ exitCode: Number.NaN })).toBeNull();
     expect(parseToolResult({ content: "invalid" })).toBeNull();
-    expect(parseToolResult({ details: { diff: 42 } })).toBeNull();
+    expect(parseToolResult({ details: { diff: 42 } })).toEqual({ details: { diff: 42 } });
   });
 
   test("ignores malformed image blocks when splitting Pi tool result images", () => {
