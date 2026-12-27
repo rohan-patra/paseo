@@ -389,3 +389,75 @@ test("resuming an older host's child does not announce the same finish twice", a
   remote.finish("t2");
   await expectReplies(watch, ["t1", "t2"]);
 });
+
+test.each([{ legacy: false }, { legacy: true }])(
+  "a host that ends a turn before it sends the idle state announces the finish (legacy: $legacy)",
+  async ({ legacy }) => {
+    const remote = createRemoteHost({ legacy, turnEndFirst: true });
+    const watch = await watchRemote(remote);
+    remote.start("t1");
+    remote.finish("t1");
+    await expectReplies(watch, ["t1"]);
+
+    remote.start("t2");
+    remote.cancel("t2");
+    await vi.waitFor(() => expect(watch.notices).toHaveLength(2));
+    expect(watch.notices[1]).toContain("was canceled");
+  },
+);
+
+/** The kinds of frames an observation of the remote agent delivers, until the test ends. */
+async function observeFrameKinds(remote: RemoteHost) {
+  const lifetime = new AbortController();
+  const kinds: string[] = [];
+  const opened = Promise.withResolvers<void>();
+  const route = remote.resolver.use(
+    remote.serverId,
+    async (host) => {
+      const { release } = await host.observe(
+        remote.agentId,
+        (frame) => kinds.push(frame.kind),
+        lifetime.signal,
+        () => {},
+      );
+      opened.resolve();
+      await new Promise((resolve) => lifetime.signal.addEventListener("abort", resolve));
+      await release();
+    },
+    lifetime.signal,
+  );
+  cleanup.push(async () => {
+    lifetime.abort();
+    await route.catch(() => {});
+  });
+  await opened.promise;
+  return kinds;
+}
+
+test("a turn end whose state never arrives is delivered after a wait", async () => {
+  const remote = createRemoteHost({ turnEndFirst: true });
+  const kinds = await observeFrameKinds(remote);
+  remote.start("t1");
+  await vi.waitFor(() => expect(kinds).toContain("turn_started"));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  remote.stream({ type: "turn_completed", provider, turnId: "t1" });
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(kinds).not.toContain("turn_ended");
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(kinds).toContain("turn_ended");
+});
+
+test("a held turn end is delivered before the next turn starts", async () => {
+  const remote = createRemoteHost({ turnEndFirst: true });
+  const kinds = await observeFrameKinds(remote);
+  remote.start("t1");
+  remote.stream({ type: "turn_completed", provider, turnId: "t1" });
+  remote.stream({ type: "turn_started", provider, turnId: "t2" });
+  await vi.waitFor(() =>
+    expect(kinds.filter((kind) => kind !== "state")).toEqual([
+      "turn_started",
+      "turn_ended",
+      "turn_started",
+    ]),
+  );
+});

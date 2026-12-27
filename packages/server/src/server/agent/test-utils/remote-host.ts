@@ -10,8 +10,11 @@ const provider = "codex";
 const FEATURES = { ownedSubscriptions: true, backgroundWorkspaces: true };
 type HostStatus = "online" | "offline" | "connecting";
 
-/** A connected host with one agent, speaking the wire protocol in the order a daemon emits it. */
-export function createRemoteHost(options: { legacy?: boolean } = {}) {
+/**
+ * A connected host with one agent, speaking the wire protocol in the order a daemon emits it.
+ * With `turnEndFirst` it sends the event that ends a turn before the state it leads to.
+ */
+export function createRemoteHost(options: { legacy?: boolean; turnEndFirst?: boolean } = {}) {
   let clock = Date.parse("2026-12-14T10:00:00.000Z");
   let link: {
     reply(message: object): void;
@@ -79,6 +82,13 @@ export function createRemoteHost(options: { legacy?: boolean } = {}) {
       payload: { subscriptionId },
     }),
   };
+
+  /** Sends a turn's end as the state it leads to and the event, in this host's order. */
+  function endTurn(patch: Partial<AgentSnapshotPayload>, event: AgentStreamEvent): void {
+    if (options.turnEndFirst) remote.stream(event);
+    remote.update(patch);
+    if (!options.turnEndFirst) remote.stream(event);
+  }
 
   const route = remoteRoute(FEATURES, (message, reply, drop) => {
     // Each connection replies on its own channel, so a new one becomes the host's link.
@@ -170,13 +180,17 @@ export function createRemoteHost(options: { legacy?: boolean } = {}) {
     },
     finish(turnId: string, patch: Partial<AgentSnapshotPayload> = {}) {
       rows.push({ turnId, item: { type: "assistant_message", text: `Reply ${turnId}` } });
-      remote.update({ status: "idle", lastSettledTurnId: turnId, ...patch });
-      remote.stream({ type: "turn_completed", provider, turnId });
+      endTurn(
+        { status: "idle", lastSettledTurnId: turnId, ...patch },
+        { type: "turn_completed", provider, turnId },
+      );
     },
     /** Ends a turn that was stopped before the agent replied. */
     cancel(turnId: string) {
-      remote.update({ status: "idle", lastSettledTurnId: turnId });
-      remote.stream({ type: "turn_canceled", provider, turnId, reason: "Interrupted" });
+      endTurn(
+        { status: "idle", lastSettledTurnId: turnId },
+        { type: "turn_canceled", provider, turnId, reason: "Interrupted" },
+      );
     },
     upgrade() {
       options.legacy = false;

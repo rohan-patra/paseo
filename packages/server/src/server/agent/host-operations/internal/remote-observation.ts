@@ -18,6 +18,8 @@ const REPLY_PAGE_SIZE = 50;
 const MAX_REPLY_PAGES = 5;
 /** Later notices wait for a reply read, so a stalled one gives up well before other requests do. */
 const REPLY_READ_TIMEOUT_MS = 5_000;
+/** How long a turn end waits for the state it leads to, when a host sends the event first. */
+const TURN_END_STATE_WAIT_MS = 5_000;
 
 type RemoteFrame = { snapshot: AgentSnapshotPayload | null } | { event: AgentStreamEvent };
 
@@ -32,6 +34,17 @@ function observeRemoteAgent(snapshot: AgentSnapshotPayload): ObservedAgent {
 
 export function isRemoteSnapshotActive(snapshot: AgentSnapshotPayload): boolean {
   return observeRemoteAgent(snapshot).active;
+}
+
+function isRunning(snapshot: AgentSnapshotPayload | null): boolean {
+  return snapshot?.status === "running" || snapshot?.status === "initializing";
+}
+
+/** Whether `event` ends a turn that `latest` still shows as running. */
+function endsBeforeItsState(event: AgentStreamEvent, latest: AgentSnapshotPayload | null): boolean {
+  if (!isTurnTerminalEvent(event)) return false;
+  if ("nextTurnPending" in event && event.nextTurnPending) return false;
+  return isRunning(latest);
 }
 
 /** A running turn reports its outcome separately. A session can initialize without a turn. */
@@ -118,8 +131,9 @@ async function readTurnReply(
 }
 
 /**
- * Watches one agent over a routed connection. The host sends an agent's new state before the event
- * that ends its turn, so the latest snapshot is the state that event belongs to.
+ * Watches one agent over a routed connection. A turn's outcome is read from the agent's state.
+ * Upstream hosts send that state before the event that ends the turn. Hosts that publish terminal
+ * events first send it after, so such an event waits for the state.
  */
 export function remoteObservation(client: DaemonClient): HostObservation {
   return {
@@ -128,20 +142,46 @@ export function remoteObservation(client: DaemonClient): HostObservation {
       let latest: AgentSnapshotPayload | null = null;
       let legacy: ReturnType<typeof createLegacySettlement> | null = null;
       let startupFrames: RemoteFrame[] | null = [];
+      let heldTurnEnd: { event: AgentStreamEvent; timer: NodeJS.Timeout } | null = null;
+
+      function deliverEvent(received: AgentStreamEvent): void {
+        const event = legacy ? legacy.event(received) : received;
+        const frame = streamEventFrame(event, () => latest && observeRemoteAgent(latest));
+        if (frame) handler(frame);
+      }
+      function dropHeldTurnEnd(): AgentStreamEvent | null {
+        if (!heldTurnEnd) return null;
+        const { event, timer } = heldTurnEnd;
+        clearTimeout(timer);
+        heldTurnEnd = null;
+        return event;
+      }
+      function deliverHeldTurnEnd(): void {
+        const event = dropHeldTurnEnd();
+        if (event) deliverEvent(event);
+      }
 
       function deliver(received: RemoteFrame): void {
         if ("event" in received) {
-          const event = legacy ? legacy.event(received.event) : received.event;
-          const frame = streamEventFrame(event, () => latest && observeRemoteAgent(latest));
-          if (frame) handler(frame);
+          const { event } = received;
+          // Turns keep their order, even when the state of the held one never came.
+          if (event.type === "turn_started" || isTurnTerminalEvent(event)) deliverHeldTurnEnd();
+          if (endsBeforeItsState(event, latest)) {
+            const timer = setTimeout(deliverHeldTurnEnd, TURN_END_STATE_WAIT_MS);
+            heldTurnEnd = { event, timer };
+            return;
+          }
+          deliverEvent(event);
           return;
         }
         const previous = latest;
         const { snapshot } = received;
+        if (!snapshot) deliverHeldTurnEnd();
         latest = legacy && snapshot ? legacy.snapshot(snapshot) : snapshot;
         if (reportsMoreThanIdle(previous, latest)) {
           handler({ kind: "state", agent: latest && observeRemoteAgent(latest) });
         }
+        if (!isRunning(latest)) deliverHeldTurnEnd();
       }
       function receive(frame: RemoteFrame): void {
         if (startupFrames) startupFrames.push(frame);
@@ -165,7 +205,9 @@ export function remoteObservation(client: DaemonClient): HostObservation {
             : "Remote host observation client disposed";
         disconnectError = new DaemonConnectionError(reason, "DAEMON_CONNECTION_LOST");
         rejectDisconnected(disconnectError);
-        if (ready) onError(disconnectError);
+        if (!ready) return;
+        deliverHeldTurnEnd();
+        onError(disconnectError);
       });
       async function whileConnected<T>(operation: Promise<T>): Promise<T> {
         const result = await Promise.race([operation, disconnected]);
@@ -194,6 +236,7 @@ export function remoteObservation(client: DaemonClient): HostObservation {
         error: onError,
       });
       const release = async () => {
+        dropHeldTurnEnd();
         unsubscribeConnectionStatus();
         unsubscribeAgentUpdates();
         await Promise.allSettled([timeline.release(), directory.release()]);
