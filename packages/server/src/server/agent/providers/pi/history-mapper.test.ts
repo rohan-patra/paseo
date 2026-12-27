@@ -133,7 +133,11 @@ describe("Pi history mapper", () => {
       {
         type: "timeline",
         provider: "pi",
-        item: { type: "reasoning", text: "checking file" },
+        item: {
+          type: "reasoning",
+          text: "checking file",
+          reasoningId: "response-1:reasoning:0",
+        },
       },
       {
         type: "timeline",
@@ -233,6 +237,24 @@ describe("Pi history mapper", () => {
       event.type === "timeline" && event.item.type === "todo" ? [event.item.items?.[0]?.text] : [],
     );
     expect(todos).toEqual(["a", "b", "a"]);
+  });
+
+  test("names each replayed thinking block, as the live stream does", async () => {
+    const events = await collectHistory([
+      {
+        role: "assistant",
+        responseId: "response-1",
+        content: [
+          { type: "thinking", thinking: "first" },
+          { type: "thinking", thinking: "second" },
+        ],
+      },
+    ]);
+
+    expect(events.map((event) => (event.type === "timeline" ? event.item : null))).toEqual([
+      { type: "reasoning", text: "first", reasoningId: "response-1:reasoning:0" },
+      { type: "reasoning", text: "second", reasoningId: "response-1:reasoning:1" },
+    ]);
   });
 
   test("replays bash execution records as completed shell calls", async () => {

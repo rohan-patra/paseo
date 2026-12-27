@@ -202,7 +202,7 @@ export class PiHistoryMapper {
     this.assistantIndex += 1;
     const messageId =
       message.responseId || `${this.provider}-history-assistant-${this.assistantIndex}`;
-    for (const content of message.content) {
+    for (const [contentIndex, content] of message.content.entries()) {
       if (content.type === "text" && content.text) {
         events.push({
           type: "timeline",
@@ -215,7 +215,11 @@ export class PiHistoryMapper {
         events.push({
           type: "timeline",
           provider: this.provider,
-          item: { type: "reasoning", text: content.thinking },
+          item: {
+            type: "reasoning",
+            text: content.thinking,
+            reasoningId: `${messageId}:reasoning:${contentIndex}`,
+          },
         });
         continue;
       }
