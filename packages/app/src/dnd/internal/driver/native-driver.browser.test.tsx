@@ -119,6 +119,7 @@ function SheetGroupHarness({
           <View testID="list-root">
             <PointerDriverHost
               source={source1}
+              isDragging={false}
               session={session}
               overlayX={overlayX}
               overlayY={overlayY}
@@ -130,6 +131,7 @@ function SheetGroupHarness({
             </PointerDriverHost>
             <PointerDriverHost
               source={source2}
+              isDragging={false}
               session={session}
               overlayX={overlayX}
               overlayY={overlayY}
@@ -194,6 +196,7 @@ function WorkspaceGroupProbe({
       <View>
         <PointerDriverHost
           source={source}
+          isDragging={false}
           session={session}
           overlayX={overlayX}
           overlayY={overlayY}
