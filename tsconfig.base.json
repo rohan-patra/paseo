@@ -10,7 +10,6 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "incremental": true,
-    "typeRoots": ["./node_modules/@types"]
+    "incremental": true
   }
 }

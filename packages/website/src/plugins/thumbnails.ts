@@ -22,7 +22,7 @@ function pluginThumbnailUrl(id: string, source: string, scale: 1 | 2): string {
 export async function handlePluginThumbnailRequest(
   request: Request,
   plugins: Plugin[],
-  fetchImage: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch> = fetch,
+  fetchImage: typeof fetch = fetch,
 ): Promise<Response> {
   const url = new URL(request.url);
   const match = /^\/plugins\/thumb\/(\d+)\/([^/]+)$/.exec(url.pathname);

@@ -145,10 +145,7 @@ function imageResponse(body: string, headers: Record<string, string> = {}) {
 // A typed fetch dependency, returning real Responses without patching the global fetch.
 function imageFetch(...responses: (Response | Error)[]) {
   const calls: { input: Parameters<typeof fetch>[0]; init: Parameters<typeof fetch>[1] }[] = [];
-  const fetchImage: NonNullable<Parameters<typeof handlePluginThumbnailRequest>[2]> = async (
-    input,
-    init,
-  ) => {
+  const fetchImage: typeof fetch = async (input, init) => {
     calls.push({ input, init });
     const response = responses.shift();
     if (!response) throw new Error("Unexpected fetch");
