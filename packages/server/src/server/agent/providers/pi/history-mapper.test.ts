@@ -215,6 +215,26 @@ describe("Pi history mapper", () => {
     ]);
   });
 
+  test("replays a repeated todo list after another tool changed the list", async () => {
+    const list = { todos: [{ content: "a", status: "pending" }] };
+    const changed = { action: "add", nextId: 2, todos: [{ id: 1, text: "b", done: false }] };
+    const run = (id: string, name: string, args: object, details?: object): PiAgentMessage[] => [
+      { role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] },
+      { role: "toolResult", toolCallId: id, toolName: name, content: [], details },
+    ];
+
+    const events = await collectHistory([
+      ...run("todo-1", "todowrite", list),
+      ...run("todo-2", "todo", { action: "add", text: "b" }, changed),
+      ...run("todo-3", "todowrite", list),
+    ]);
+
+    const todos = events.flatMap((event) =>
+      event.type === "timeline" && event.item.type === "todo" ? [event.item.items?.[0]?.text] : [],
+    );
+    expect(todos).toEqual(["a", "b", "a"]);
+  });
+
   test("replays bash execution records as completed shell calls", async () => {
     await expect(
       collectHistory([

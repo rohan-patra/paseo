@@ -2069,6 +2069,66 @@ describe("PiRpcAgentSession", () => {
     await session.close();
   });
 
+  test("streams a repeated todo list after another tool changed the list", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    await session.startTurn("track work");
+    const run = (toolCallId: string, toolName: string, args: object, result: object) => {
+      fakeSession.emit({ type: "tool_execution_start", toolCallId, toolName, args });
+      fakeSession.emit({
+        type: "tool_execution_end",
+        toolCallId,
+        toolName,
+        result,
+        isError: false,
+      });
+    };
+    const list = { todos: [{ content: "a", status: "pending" }] };
+    const changed = { action: "add", nextId: 2, todos: [{ id: 1, text: "b", done: false }] };
+
+    run("todo-1", "todowrite", list, { text: "Updated todo list." });
+    run("todo-2", "todo", { action: "add", text: "b" }, { details: changed });
+    run("todo-3", "todowrite", list, { text: "Updated todo list." });
+
+    const todos = events.timelineItems().filter((item) => item.type === "todo");
+    expect(todos.map((todo) => todo.items?.[0]?.text)).toEqual(["a", "b", "a"]);
+    await session.close();
+  });
+
+  test("does not repeat the todo list that replayed history already shows", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    const list = { todos: [{ content: "a", status: "pending" }] };
+    fakeSession.messages = [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "todo-1", name: "todowrite", arguments: list }],
+      },
+      { role: "toolResult", toolCallId: "todo-1", toolName: "todowrite", content: [] },
+    ];
+    for await (const _event of session.streamHistory()) {
+      // Replay the whole history, as resuming a session does.
+    }
+
+    await session.startTurn("track work");
+    fakeSession.emit({
+      type: "tool_execution_start",
+      toolCallId: "todo-2",
+      toolName: "todowrite",
+      args: list,
+    });
+    fakeSession.emit({
+      type: "tool_execution_end",
+      toolCallId: "todo-2",
+      toolName: "todowrite",
+      result: { text: "Updated todo list." },
+      isError: false,
+    });
+
+    expect(events.timelineItems().filter((item) => item.type === "todo")).toEqual([]);
+    await session.close();
+  });
+
   test("does not stream failed todowrite calls as timeline todos", async () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();

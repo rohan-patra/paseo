@@ -79,7 +79,8 @@ export function getUserMessageText(content: string | (PiTextContent | PiImageCon
 
 export class PiHistoryMapper {
   private readonly pendingToolCalls = new Map<string, PiTrackedToolCall>();
-  private lastTodoItem: Extract<AgentTimelineItem, { type: "todo" }> | null = null;
+  /** The todo list on screen after the rows replayed so far. */
+  lastTodoItem: Extract<AgentTimelineItem, { type: "todo" }> | null = null;
   private readonly hydrations: Promise<AgentStreamEvent[]>[] = [];
   private userIndex = 0;
   private assistantIndex = 0;
@@ -322,6 +323,9 @@ export class PiHistoryMapper {
 
   private extensionEvents(mapping: PiExtensionEventOutput | undefined): AgentStreamEvent[] {
     if (!mapping) return [];
+    for (const event of mapping.events) {
+      if (event.type === "timeline" && event.item.type === "todo") this.lastTodoItem = event.item;
+    }
     this.hydrations.push(mapping.hydration);
     return mapping.events;
   }
@@ -377,7 +381,7 @@ export async function* streamPiHistory(
 ): AsyncGenerator<AgentStreamEvent, PiHistoryReplay> {
   const mapper = new PiHistoryMapper(provider, userEntries, hooks, extensionHost);
   const turns = piReplayedTurns();
-  const replay: PiHistoryReplay = { lastReply: null };
+  const replay: PiHistoryReplay = { lastReply: null, lastTodoItem: null };
   // Each finished turn's metrics follow its rows, as they do live.
   const turnCompleted = (metrics: AgentMetric[]): AgentStreamEvent[] =>
     metrics.length ? [{ type: "turn_completed", provider, metrics }] : [];
@@ -395,6 +399,7 @@ export async function* streamPiHistory(
   yield* await mapper.settleOpenToolCallsAtEnd();
   yield* turnCompleted(turns.end());
   replay.lastReply = turns.lastReply;
+  replay.lastTodoItem = mapper.lastTodoItem;
   for (const event of await mapper.hydrate()) {
     if (signal?.aborted) return replay;
     yield event;
@@ -405,6 +410,8 @@ export async function* streamPiHistory(
 export interface PiHistoryReplay {
   /** The most recent reply replayed, for the session's metrics. */
   lastReply: MeasuredStep | null;
+  /** The last todo list replayed, so the live stream does not show it again. */
+  lastTodoItem: Extract<AgentTimelineItem, { type: "todo" }> | null;
 }
 
 function toToolResultTimelineItem(input: {

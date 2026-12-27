@@ -2072,6 +2072,7 @@ export class PiRpcAgentSession implements AgentSession {
         this.closeController.signal,
       );
       this.lastReply ??= replay.lastReply;
+      this.lastTodoItem ??= replay.lastTodoItem;
       const stats = await this.runtimeSession.getSessionStats().catch((error: unknown) => {
         this.logger.debug({ err: error }, "Pi session stats unavailable for history");
         return null;
@@ -2536,6 +2537,8 @@ export class PiRpcAgentSession implements AgentSession {
   }
 
   private emit(event: AgentStreamEvent): void {
+    // Extensions show todo lists too; todowrite compares against whichever list is on screen.
+    if (event.type === "timeline" && event.item.type === "todo") this.lastTodoItem = event.item;
     if (this.pendingOutput) {
       this.emitAsync(() => Promise.resolve([event]));
       return;
@@ -3461,7 +3464,6 @@ export class PiRpcAgentSession implements AgentSession {
     if (JSON.stringify(item) === JSON.stringify(this.lastTodoItem)) {
       return;
     }
-    this.lastTodoItem = item;
     this.emit({
       type: "timeline",
       provider: this.provider,
