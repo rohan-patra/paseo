@@ -350,7 +350,10 @@ test.skipIf(process.platform === "win32")(
           run,
           ORIGIN_ONLY,
         );
-        expect(String(result.failures[0]?.error)).toContain("unable to get password");
+        // Git versions that know `credential.interactive` word this differently from older ones.
+        expect(String(result.failures[0]?.error)).toMatch(
+          /unable to get password|terminal prompts disabled/,
+        );
         expect(isGitFetchAuthError(result.failures[0]?.error)).toBe(true);
       }
       await expect(readFile(join(root, "prompts"), "utf8")).rejects.toMatchObject({
@@ -1012,7 +1015,8 @@ describe.skipIf(process.platform === "win32")("background fetch SSH and credenti
       });
 
       expect(result.failures).toEqual([]);
-      expect(overlays).toEqual([undefined]);
+      // Git before 2.41 fetches twice, so check what was passed rather than how often.
+      expect(new Set(overlays)).toEqual(new Set([undefined]));
     });
   });
 
