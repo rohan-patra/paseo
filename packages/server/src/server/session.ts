@@ -2801,7 +2801,7 @@ export class Session {
             internal: event.agent.internal,
             background: event.agent.background,
             lifecycle: event.agent.lifecycle,
-            pendingPermissionCount: event.agent.pendingPermissions?.size ?? 0,
+            pendingPermissionCount: event.agent.pendingPermissions.size,
             requiresAttention: event.agent.attention?.requiresAttention === true,
             attentionReason: event.agent.attention?.requiresAttention
               ? event.agent.attention.attentionReason
@@ -2838,6 +2838,8 @@ export class Session {
           );
           return;
         }
+
+        if (event.type === "out_of_band_completed") return;
 
         const serializedEvent = serializeAgentStreamEvent(event.event);
         if (!serializedEvent) {
