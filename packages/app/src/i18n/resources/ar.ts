@@ -794,6 +794,7 @@ export const ar: TranslationResources = {
         reservedName: "هذا الاسم محجوز. اختر اسمًا آخر.",
         invalidName: "أدخل اسمًا لا يتجاوز 80 حرفًا.",
         notFound: "لم يعد هذا الملف موجودًا.",
+        loadFailed: "تعذر تحميل ملفات المتصفح.",
         saveFailed: "تعذر حفظ الملف. حاول مرة أخرى.",
         attachFailed: "تعذر فتح علامة التبويب هذه في ملف المتصفح الخاص بها.",
       },
@@ -2059,7 +2060,6 @@ export const ar: TranslationResources = {
   },
   branchSwitcher: {
     failedToLoad: "تعذّر تحميل الفروع. أعد فتح قائمة الفروع للمحاولة مرة أخرى.",
-    triggerTooltip: "تبديل فرع مساحة العمل",
     currentBranch: "الفرع الحالي:{{branchName}}. اضغط لتبديل الفرع.",
     detachedHead: "منفصل عند {{commit}}. اضغط لتبديل الفرع.",
     unknown: "فرع غير معروف",

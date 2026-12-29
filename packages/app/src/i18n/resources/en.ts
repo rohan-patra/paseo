@@ -785,6 +785,7 @@ export const en = {
         reservedName: "This name is reserved",
         invalidName: "Use up to 80 characters",
         notFound: "Profile not found",
+        loadFailed: "Unable to load browser profiles",
         saveFailed: "Unable to save profile",
         attachFailed: "Unable to open browser profile",
       },
@@ -2017,7 +2018,6 @@ export const en = {
     openPath: "Open path",
   },
   branchSwitcher: {
-    triggerTooltip: "Switch workspace branch",
     currentBranch: "Current branch: {{branchName}}. Press to switch branch.",
     detachedHead: "Detached at {{commit}}. Press to switch branch.",
     unknown: "Unknown branch",

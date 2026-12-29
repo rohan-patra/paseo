@@ -792,6 +792,7 @@ export const fr: TranslationResources = {
         reservedName: "Ce nom est réservé. Choisissez-en un autre.",
         invalidName: "Saisissez un nom de 80 caractères maximum.",
         notFound: "Ce profil n'existe plus.",
+        loadFailed: "Impossible de charger les profils de navigateur.",
         saveFailed: "Impossible d'enregistrer le profil. Réessayez.",
         attachFailed: "Impossible d'ouvrir cet onglet dans son profil de navigateur.",
       },
@@ -2049,7 +2050,6 @@ export const fr: TranslationResources = {
   },
   branchSwitcher: {
     failedToLoad: "Impossible de charger les branches. Rouvrez le sélecteur pour réessayer.",
-    triggerTooltip: "Changer la branche de l’espace de travail",
     currentBranch: "Branche actuelle : {{branchName}}. Appuyez pour changer de branche.",
     detachedHead: "HEAD détaché sur {{commit}}. Appuyez pour changer de branche.",
     unknown: "Branche inconnue",

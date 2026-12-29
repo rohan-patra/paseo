@@ -788,6 +788,7 @@ export const ptBR: TranslationResources = {
         reservedName: "Este nome é reservado. Escolha outro nome.",
         invalidName: "Informe um nome com até 80 caracteres.",
         notFound: "Este perfil não existe mais.",
+        loadFailed: "Não foi possível carregar os perfis do navegador.",
         saveFailed: "Não foi possível salvar o perfil. Tente novamente.",
         attachFailed: "Não foi possível abrir esta aba no seu perfil do navegador.",
       },
@@ -2016,7 +2017,6 @@ export const ptBR: TranslationResources = {
   },
   branchSwitcher: {
     failedToLoad: "Não foi possível carregar as branches. Reabra o seletor para tentar novamente.",
-    triggerTooltip: "Trocar branch do workspace",
     currentBranch: "Branch atual: {{branchName}}. Pressione para trocar de branch.",
     detachedHead: "HEAD desanexado em {{commit}}. Pressione para trocar de branch.",
     unknown: "Branch desconhecida",

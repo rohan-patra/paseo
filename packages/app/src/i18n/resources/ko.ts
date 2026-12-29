@@ -787,6 +787,7 @@ export const ko: TranslationResources = {
         reservedName: "예약된 이름입니다. 다른 이름을 선택하세요.",
         invalidName: "80자 이하의 이름을 입력하세요.",
         notFound: "이 프로필은 더 이상 존재하지 않습니다.",
+        loadFailed: "브라우저 프로필을 불러오지 못했습니다.",
         saveFailed: "프로필을 저장하지 못했습니다. 다시 시도하세요.",
         attachFailed: "이 탭을 해당 브라우저 프로필로 열지 못했습니다.",
       },
@@ -2023,7 +2024,6 @@ export const ko: TranslationResources = {
   },
   branchSwitcher: {
     failedToLoad: "브랜치를 불러오지 못했습니다. 선택기를 다시 열어 재시도하세요.",
-    triggerTooltip: "워크스페이스 브랜치 전환",
     currentBranch: "현재 브랜치: {{branchName}}. 브랜치를 전환하려면 누르세요.",
     detachedHead: "{{commit}}에서 분리됨. 눌러서 브랜치를 전환하세요.",
     unknown: "알 수 없는 브랜치",
