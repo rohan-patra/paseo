@@ -651,6 +651,13 @@ export const ptBR: TranslationResources = {
       linkCopiedLabel: "Link",
       openFailed: "Não foi possível abrir o link",
     },
+    imageActions: {
+      copyImage: "Copiar imagem",
+      saveImageAs: "Salvar imagem como…",
+      imageCopiedLabel: "Imagem",
+      copyFailed: "Não foi possível copiar a imagem",
+      saveFailed: "Não foi possível salvar a imagem",
+    },
     fileActions: {
       revealInFiles: "Mostrar em Arquivos",
       openInDefaultApp: "Abrir no app padrão",
@@ -3742,6 +3749,8 @@ export const ptBR: TranslationResources = {
     shortcuts: {
       dialogTitle: "Atalhos",
       searchPlaceholder: "Pesquisar atalhos",
+      clearSearch: "Limpar pesquisa",
+      noSearchMatches: 'Nenhum atalho corresponde a "{{query}}"',
       unavailableOnMobile: "Atalhos de teclado estão disponíveis apenas no desktop",
       capturePrompt: "Pressione o atalho...",
       captureIndexPrompt: "Termine com um número de 1 a 9.",

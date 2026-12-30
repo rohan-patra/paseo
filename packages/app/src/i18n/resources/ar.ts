@@ -657,6 +657,13 @@ export const ar: TranslationResources = {
       linkCopiedLabel: "الرابط",
       openFailed: "تعذر فتح الرابط",
     },
+    imageActions: {
+      copyImage: "نسخ الصورة",
+      saveImageAs: "حفظ الصورة باسم…",
+      imageCopiedLabel: "الصورة",
+      copyFailed: "تعذر نسخ الصورة",
+      saveFailed: "تعذر حفظ الصورة",
+    },
     fileActions: {
       revealInFiles: "إظهار في الملفات",
       openInDefaultApp: "فتح بالتطبيق الافتراضي",
@@ -3806,6 +3813,8 @@ export const ar: TranslationResources = {
     shortcuts: {
       dialogTitle: "الاختصارات",
       searchPlaceholder: "البحث في الاختصارات",
+      clearSearch: "مسح البحث",
+      noSearchMatches: 'لا توجد اختصارات تطابق "{{query}}"',
       unavailableOnMobile: "اختصارات لوحة المفاتيح متاحة فقط على سطح المكتب",
       capturePrompt: "اضغط على الاختصار...",
       captureIndexPrompt: "اختم برقم من 1 إلى 9.",

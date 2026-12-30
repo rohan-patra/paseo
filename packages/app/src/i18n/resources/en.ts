@@ -648,6 +648,13 @@ export const en = {
       linkCopiedLabel: "Link",
       openFailed: "Couldn't open link",
     },
+    imageActions: {
+      copyImage: "Copy Image",
+      saveImageAs: "Save Image As…",
+      imageCopiedLabel: "Image",
+      copyFailed: "Couldn't copy image",
+      saveFailed: "Couldn't save image",
+    },
     fileActions: {
       revealInFiles: "Reveal in Files",
       openInDefaultApp: "Open in default app",
@@ -3857,6 +3864,8 @@ export const en = {
     shortcuts: {
       dialogTitle: "Shortcuts",
       searchPlaceholder: "Search shortcuts",
+      clearSearch: "Clear search",
+      noSearchMatches: 'No shortcuts match "{{query}}"',
       unavailableOnMobile: "Keyboard shortcuts are only available on desktop",
       capturePrompt: "Press shortcut...",
       captureIndexPrompt: "End with a number from 1 to 9.",

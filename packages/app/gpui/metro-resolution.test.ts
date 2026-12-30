@@ -406,6 +406,38 @@ const CASES = [
     native: path.join(APP_DIR, "src/components/viewport-window/index.tsx"),
     web: path.join(APP_DIR, "src/components/viewport-window/index.web.tsx"),
   },
+  {
+    label: "initial theme",
+    origin: path.join(APP_DIR, "src/styles/unistyles.ts"),
+    specifier: "./initial-theme",
+    gpui: path.join(APP_DIR, "src/styles/initial-theme.gpui.ts"),
+    native: path.join(APP_DIR, "src/styles/initial-theme.ts"),
+    web: path.join(APP_DIR, "src/styles/initial-theme.ts"),
+  },
+  {
+    label: "initial settings",
+    origin: path.join(APP_DIR, "src/hooks/use-settings/index.ts"),
+    specifier: "./initial-settings",
+    gpui: path.join(APP_DIR, "src/hooks/use-settings/initial-settings.gpui.ts"),
+    native: path.join(APP_DIR, "src/hooks/use-settings/initial-settings.ts"),
+    web: path.join(APP_DIR, "src/hooks/use-settings/initial-settings.ts"),
+  },
+  {
+    label: "apply root font",
+    origin: path.join(APP_DIR, "src/appearance/apply.ts"),
+    specifier: "./apply-root-font",
+    gpui: path.join(APP_DIR, "src/appearance/apply-root-font.gpui.ts"),
+    native: path.join(APP_DIR, "src/appearance/apply-root-font.ts"),
+    web: path.join(APP_DIR, "src/appearance/apply-root-font.web.ts"),
+  },
+  {
+    label: "image context menu actions",
+    origin: path.join(APP_DIR, "src/components/image-context-menu/index.tsx"),
+    specifier: "./actions",
+    gpui: path.join(APP_DIR, "src/components/image-context-menu/actions.gpui.ts"),
+    native: path.join(APP_DIR, "src/components/image-context-menu/actions.ts"),
+    web: path.join(APP_DIR, "src/components/image-context-menu/actions.ts"),
+  },
 ];
 
 // The file each non-GPUI target resolves: Electron may have its own, otherwise the platform's
@@ -809,7 +841,7 @@ describe("GPUI Metro platform rule", () => {
     ).toBe(path.join(GPUI_DIR, "adapters/paste-input.js"));
   });
 
-  test("editor capabilities enable editing on GPUI (without Vim) and web/Electron, and disable it on mobile", async () => {
+  test("editor capabilities enable editing and Vim on GPUI and web/Electron, and disable them on mobile", async () => {
     const origin = path.join(APP_DIR, "src/file-panels/source/panel.tsx");
     const specifier = "./editor/capabilities";
     const baseFile = path.join(APP_DIR, "src/file-panels/source/editor/capabilities.ts");
@@ -848,7 +880,7 @@ describe("GPUI Metro platform rule", () => {
     });
     expect(gpuiCaps).toMatchObject({
       supportsSourceEditing: true,
-      supportsVimKeybindings: false,
+      supportsVimKeybindings: true,
     });
     expect(webCaps).toMatchObject({
       supportsSourceEditing: true,

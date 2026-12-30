@@ -653,6 +653,13 @@ export const es: TranslationResources = {
       linkCopiedLabel: "Enlace",
       openFailed: "No se pudo abrir el enlace",
     },
+    imageActions: {
+      copyImage: "Copiar imagen",
+      saveImageAs: "Guardar imagen como…",
+      imageCopiedLabel: "Imagen",
+      copyFailed: "No se pudo copiar la imagen",
+      saveFailed: "No se pudo guardar la imagen",
+    },
     fileActions: {
       revealInFiles: "Mostrar en Archivos",
       openInDefaultApp: "Abrir con la app predeterminada",
@@ -3765,6 +3772,8 @@ export const es: TranslationResources = {
     shortcuts: {
       dialogTitle: "Atajos",
       searchPlaceholder: "Buscar atajos",
+      clearSearch: "Borrar búsqueda",
+      noSearchMatches: 'Ningún atajo coincide con "{{query}}"',
       unavailableOnMobile: "Los atajos de teclado solo están disponibles en el escritorio",
       capturePrompt: "Presione el acceso directo...",
       captureIndexPrompt: "Termina con un número del 1 al 9.",

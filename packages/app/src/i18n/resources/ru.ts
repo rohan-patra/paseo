@@ -657,6 +657,13 @@ export const ru: TranslationResources = {
       linkCopiedLabel: "Ссылка",
       openFailed: "Не удалось открыть ссылку",
     },
+    imageActions: {
+      copyImage: "Копировать изображение",
+      saveImageAs: "Сохранить изображение как…",
+      imageCopiedLabel: "Изображение",
+      copyFailed: "Не удалось скопировать изображение",
+      saveFailed: "Не удалось сохранить изображение",
+    },
     fileActions: {
       revealInFiles: "Показать в «Файлах»",
       openInDefaultApp: "Открыть в приложении по умолчанию",
@@ -3829,6 +3836,8 @@ export const ru: TranslationResources = {
     shortcuts: {
       dialogTitle: "Сочетания клавиш",
       searchPlaceholder: "Поиск сочетаний клавиш",
+      clearSearch: "Очистить поиск",
+      noSearchMatches: "Нет сочетаний клавиш по запросу «{{query}}»",
       unavailableOnMobile: "Сочетания клавиш доступны только на рабочем столе.",
       capturePrompt: "Нажмите сочетание клавиш...",
       captureIndexPrompt: "Завершите цифрой от 1 до 9.",

@@ -649,6 +649,13 @@ export const zhCN: TranslationResources = {
       linkCopiedLabel: "链接",
       openFailed: "无法打开链接",
     },
+    imageActions: {
+      copyImage: "复制图片",
+      saveImageAs: "图片另存为…",
+      imageCopiedLabel: "图片",
+      copyFailed: "无法复制图片",
+      saveFailed: "无法保存图片",
+    },
     fileActions: {
       revealInFiles: "在文件中显示",
       openInDefaultApp: "用默认应用打开",
@@ -3713,6 +3720,8 @@ export const zhCN: TranslationResources = {
     shortcuts: {
       dialogTitle: "快捷键",
       searchPlaceholder: "搜索快捷键",
+      clearSearch: "清除搜索",
+      noSearchMatches: "没有匹配“{{query}}”的快捷键",
       unavailableOnMobile: "键盘快捷键仅在桌面端可用",
       capturePrompt: "按下快捷键...",
       captureIndexPrompt: "请以 1 到 9 的数字结尾。",

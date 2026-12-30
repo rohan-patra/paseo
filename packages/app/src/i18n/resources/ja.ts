@@ -652,6 +652,13 @@ export const ja: TranslationResources = {
       linkCopiedLabel: "リンク",
       openFailed: "リンクを開けませんでした",
     },
+    imageActions: {
+      copyImage: "画像をコピー",
+      saveImageAs: "名前を付けて画像を保存…",
+      imageCopiedLabel: "画像",
+      copyFailed: "画像をコピーできませんでした",
+      saveFailed: "画像を保存できませんでした",
+    },
     fileActions: {
       revealInFiles: "ファイル一覧で表示",
       openInDefaultApp: "既定のアプリで開く",
@@ -3740,6 +3747,8 @@ export const ja: TranslationResources = {
     shortcuts: {
       dialogTitle: "ショートカット",
       searchPlaceholder: "ショートカットを検索",
+      clearSearch: "検索をクリア",
+      noSearchMatches: "「{{query}}」に一致するショートカットはありません",
       unavailableOnMobile: "キーボードショートカットはデスクトップでのみ利用できます",
       capturePrompt: "ショートカットを押してください...",
       captureIndexPrompt: "最後に1〜9の数字を入力してください。",
