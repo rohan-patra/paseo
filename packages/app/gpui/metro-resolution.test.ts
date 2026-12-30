@@ -438,6 +438,22 @@ const CASES = [
     native: path.join(APP_DIR, "src/components/image-context-menu/actions.ts"),
     web: path.join(APP_DIR, "src/components/image-context-menu/actions.ts"),
   },
+  {
+    label: "resize drag cursor",
+    origin: path.join(APP_DIR, "src/components/resize-handle/handle.tsx"),
+    specifier: "./drag-cursor",
+    gpui: path.join(APP_DIR, "src/components/resize-handle/drag-cursor.gpui.tsx"),
+    native: path.join(APP_DIR, "src/components/resize-handle/drag-cursor.ts"),
+    web: path.join(APP_DIR, "src/components/resize-handle/drag-cursor.web.ts"),
+  },
+  {
+    label: "markdown link hover",
+    origin: path.join(APP_DIR, "src/components/markdown/renderer.tsx"),
+    specifier: "./link-hover",
+    gpui: path.join(APP_DIR, "src/components/markdown/link-hover/index.gpui.tsx"),
+    native: path.join(APP_DIR, "src/components/markdown/link-hover/index.tsx"),
+    web: path.join(APP_DIR, "src/components/markdown/link-hover/index.tsx"),
+  },
 ];
 
 // The file each non-GPUI target resolves: Electron may have its own, otherwise the platform's
@@ -839,6 +855,15 @@ describe("GPUI Metro platform rule", () => {
         "@mattermost/react-native-paste-input",
       ),
     ).toBe(path.join(GPUI_DIR, "adapters/paste-input.js"));
+    expect(resolve(path.join(APP_DIR, "src/utils/app-version.ts"), "expo-constants")).toBe(
+      path.join(GPUI_DIR, "adapters/expo-constants.js"),
+    );
+    expect(
+      resolve(
+        path.join(APP_DIR, "../../node_modules/expo-linking/build/Linking.js"),
+        "./ExpoLinking",
+      ),
+    ).toBe(path.join(GPUI_DIR, "adapters/expo-linking.js"));
   });
 
   test("editor capabilities enable editing and Vim on GPUI and web/Electron, and disable them on mobile", async () => {
