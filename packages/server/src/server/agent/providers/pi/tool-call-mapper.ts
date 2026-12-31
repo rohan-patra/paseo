@@ -2,10 +2,13 @@ import { truncateDiffText } from "../tool-call-mapper-utils.js";
 import { isRecord } from "./record.js";
 import type { McpToolIdentity, ToolCallDetail } from "../../agent-sdk-types.js";
 import type { ProviderImageOutput } from "../provider-image-output.js";
+import { withCommandDescription } from "../shell-command-description.js";
 
 interface BashToolInput {
   command: string;
   timeout?: number;
+  /** What the call does, in the agent's words. Extension `bash` tools such as AFT's send it. */
+  description?: unknown;
 }
 
 interface ReadToolInput {
@@ -179,7 +182,7 @@ function optionalBoolean(value: unknown): value is boolean | undefined {
 
 function parseBashToolArgs(rawArgs: unknown): BashToolInput | null {
   if (!isRecord(rawArgs) || typeof rawArgs.command !== "string") return null;
-  const out: BashToolInput = { command: rawArgs.command };
+  const out: BashToolInput = { command: rawArgs.command, description: rawArgs.description };
   return copyOptional(rawArgs, out, "timeout", optionalNumber) ? out : null;
 }
 
@@ -463,7 +466,7 @@ export function mapToolDetail(toolCall: PiTrackedToolCall, result?: PiToolResult
       const summary = resolveToolCallOutput(parsedResult);
       return {
         type: "shell",
-        command: toolCall.args.command,
+        command: withCommandDescription(toolCall.args.command, toolCall.args.description),
         output: summary.output,
         exitCode: summary.exitCode,
       };

@@ -42,6 +42,20 @@ describe("claude tool-call mapper", () => {
     expect(expectMapped(item).mcp).toEqual(mcp);
   });
 
+  it("puts Bash's description above the command", () => {
+    const item = mapClaudeRunningToolCall({
+      callId: "claude-shell-description",
+      name: "Bash",
+      input: { command: "npm test", description: "Run the unit tests" },
+      output: null,
+    });
+
+    expect(expectMapped(item).detail).toMatchObject({
+      type: "shell",
+      command: "# Run the unit tests\nnpm test",
+    });
+  });
+
   // Claude streams a tool_use block with `input: {}` first, then the arguments as partial JSON.
   // An optional argument can complete before the identifying one.
   it.each([

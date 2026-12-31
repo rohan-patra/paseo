@@ -8,6 +8,7 @@ import {
   stripReadLineNumberGutter,
   truncateDiffText,
 } from "./tool-call-mapper-utils.js";
+import { withCommandDescription } from "./shell-command-description.js";
 
 export const CommandValueSchema = z.union([z.string(), z.array(z.string())]);
 
@@ -109,6 +110,7 @@ export const ToolShellInputSchema = z
     return {
       command,
       cwd: nonEmptyString(value.cwd) ?? nonEmptyString(value.directory),
+      description: value.description,
     };
   });
 
@@ -824,7 +826,7 @@ export function toShellToolDetail(
 
   return {
     type: "shell",
-    command,
+    command: withCommandDescription(command, input?.description),
     ...(input?.cwd ? { cwd: input.cwd } : {}),
     ...(output?.output ? { output: output.output } : {}),
     ...(output?.exitCode !== undefined ? { exitCode: output.exitCode } : {}),

@@ -23,6 +23,36 @@ describe("Pi tool call mapper", () => {
     });
   });
 
+  test("puts the agent's command description above the command", () => {
+    const toolCall = parseToolArgs("bash", {
+      command: "npm test",
+      description: "Running the\n  unit tests",
+    });
+
+    expect(mapToolDetail(toolCall)).toMatchObject({
+      type: "shell",
+      command: "# Running the unit tests\nnpm test",
+    });
+  });
+
+  test.each([undefined, "", "  \n ", 7])(
+    "leaves the command alone when the description is %o",
+    (description) => {
+      const toolCall = parseToolArgs("bash", { command: "npm test", description });
+
+      expect(mapToolDetail(toolCall)).toMatchObject({ type: "shell", command: "npm test" });
+    },
+  );
+
+  test("does not repeat a description the command already starts with", () => {
+    const toolCall = parseToolArgs("bash", {
+      command: "# Running tests\nnpm test",
+      description: "Running tests",
+    });
+
+    expect(mapToolDetail(toolCall)).toMatchObject({ command: "# Running tests\nnpm test" });
+  });
+
   test("prefers the native edit patch over Pi's display diff", () => {
     const toolCall = parseToolArgs("edit", {
       path: "app.ts",
