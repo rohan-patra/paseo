@@ -4,7 +4,8 @@
  */
 export function withCommandDescription(command: string, description: unknown): string {
   if (!command || typeof description !== "string") return command;
-  const line = description.replace(/\s+/g, " ").trim();
+  // `\s` misses U+0085 and the other control characters.
+  const line = description.replace(/[\s\p{Cc}]+/gu, " ").trim();
   if (!line) return command;
   const comment = `# ${line}`;
   return command.startsWith(`${comment}\n`) ? command : `${comment}\n${command}`;

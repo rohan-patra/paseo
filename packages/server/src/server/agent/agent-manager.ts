@@ -10759,7 +10759,8 @@ function matchesImportableSessionQuery(
 }
 
 export function commandMayHaveChangedExternalState(command: string): boolean {
-  const normalized = command.toLowerCase();
+  // Comment lines run nothing, including the description the daemon puts above a command.
+  const normalized = command.replace(/^\s*#.*$/gm, "").toLowerCase();
   // Commands that operate on remote state and do NOT trigger local file
   // watchers. Local git mutations (commit, checkout, merge, rebase, reset,
   // pull) are already caught by watchers on .git/HEAD and refs/heads/.

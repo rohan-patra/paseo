@@ -16530,6 +16530,11 @@ test("session metrics reach the agent snapshot, stay off the stream, and survive
   await restarted.closeAgent(agent.id);
 });
 
+test("commandMayHaveChangedExternalState ignores comment lines", () => {
+  expect(commandMayHaveChangedExternalState("# Explain git push\necho hi")).toBe(false);
+  expect(commandMayHaveChangedExternalState("# Publish the branch\ngit push")).toBe(true);
+});
+
 test("commandMayHaveChangedExternalState matches remote-state commands", () => {
   // GitHub PR operations (remote, no local file changes)
   expect(commandMayHaveChangedExternalState("gh pr merge 123")).toBe(true);

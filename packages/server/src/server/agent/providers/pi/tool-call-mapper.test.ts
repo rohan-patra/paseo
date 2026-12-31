@@ -44,6 +44,17 @@ describe("Pi tool call mapper", () => {
     },
   );
 
+  test("strips control characters from the description", () => {
+    const toolCall = parseToolArgs("bash", {
+      command: "npm test",
+      description: "Running\u0085the\u0007tests\u2028now",
+    });
+
+    expect(mapToolDetail(toolCall)).toMatchObject({
+      command: "# Running the tests now\nnpm test",
+    });
+  });
+
   test("does not repeat a description the command already starts with", () => {
     const toolCall = parseToolArgs("bash", {
       command: "# Running tests\nnpm test",

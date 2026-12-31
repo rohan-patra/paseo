@@ -36,6 +36,31 @@ describe("Pi history mapper", () => {
         : [],
     );
 
+  test("replays a bash call with its description above the command", async () => {
+    const events = await collectHistory([
+      { role: "user", content: "run it" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "t1",
+            name: "bash",
+            arguments: { command: "npm test", description: "Running the tests" },
+          },
+        ],
+      },
+    ]);
+    const commands = events.flatMap((event) =>
+      event.type === "timeline" &&
+      event.item.type === "tool_call" &&
+      event.item.detail.type === "shell"
+        ? [event.item.detail.command]
+        : [],
+    );
+    expect(new Set(commands)).toEqual(new Set(["# Running the tests\nnpm test"]));
+  });
+
   test("settles a tool call with no result once a later user message follows it", async () => {
     const events = await collectHistory([
       ...unansweredCall,
