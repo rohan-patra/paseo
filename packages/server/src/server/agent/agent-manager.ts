@@ -654,6 +654,17 @@ export interface SubscribeOptions {
 
 type ProviderSubagentStreamEvent = Extract<AgentStreamEvent, { type: "provider_subagent" }>;
 
+/** The child history to bring into a timeline that initialization did not already fill. */
+function replayedSubagentEvents(
+  session: AgentSession,
+  timeline: "created" | "kept" | "imported",
+  providerImport: ProviderImportRegistration | undefined,
+): readonly ProviderSubagentStreamEvent[] {
+  if (providerImport) return providerImport.subagents;
+  if (timeline !== "kept") return [];
+  return session.replayedSubagents?.() ?? [];
+}
+
 interface ProviderHistory {
   entries: TimelineEntry[];
   subagents: ProviderSubagentStreamEvent[];
@@ -687,6 +698,7 @@ interface ImportAgentSessionInput {
 
 interface ProviderImportRegistration {
   history: readonly TimelineEntry[];
+  subagents: readonly ProviderSubagentStreamEvent[];
   assertWorkspaceActive: ImportAgentSessionInput["assertWorkspaceActive"];
 }
 
@@ -785,6 +797,16 @@ export interface ArchivedQueueBoundary {
 interface LifecycleMutationTail {
   settled: Promise<void>;
   archive?: { requestedArchivedAt?: string; result: Promise<{ archivedAt: string }> };
+}
+
+interface NativeArchiveTarget {
+  provider: AgentProvider;
+  handle: AgentPersistenceHandle;
+  nativeSessionId: string;
+  storeKey: string | undefined;
+  lockKey: string | undefined;
+  wasEnabled: boolean;
+  role: "current" | "previous";
 }
 
 export interface ProviderAvailability {
@@ -916,6 +938,28 @@ function formatSubmittedTimelineItem(input: {
     ...(messageId ? { messageId: item.clientMessageId ?? messageId } : {}),
     ...(rowImages && rowImages.length > 0 ? { images: rowImages } : {}),
     ...(author ? { author } : {}),
+  };
+}
+
+function resolveProjectedProviderPromptText(rawText: string): {
+  fallback: string;
+  byMessageId: ReadonlyMap<string, string>;
+} {
+  const projected = projectAgentMessages({ type: "user_message", text: rawText });
+  const byMessageId = new Map<string, string>();
+  let singleText: string | undefined;
+  let userCount = 0;
+  for (const item of projected) {
+    if (item.type !== "user_message") continue;
+    userCount += 1;
+    singleText = item.text;
+    if (item.clientMessageId) {
+      byMessageId.set(item.clientMessageId, item.text);
+    }
+  }
+  return {
+    fallback: userCount === 1 && singleText !== undefined ? singleText : rawText,
+    byMessageId,
   };
 }
 
@@ -1060,6 +1104,8 @@ interface ManagedAgentBase {
   effectiveOptions?: ProviderOptions;
   currentModeId: string | null;
   pendingPermissions: Map<string, AgentPermissionRequest>;
+  /** Owning turn ID per pending permission when the provider scoped the request to a turn. */
+  pendingPermissionTurnIds: Map<string, string>;
   bufferedPermissionResolutions: Map<
     string,
     Extract<AgentStreamEvent, { type: "permission_resolved" }>
@@ -1632,6 +1678,7 @@ export class AgentManager {
     RetiredInternalAgent & { expiresAt: number }
   >();
   private readonly sessionStoreProviders = new Map<AgentProvider, readonly AgentProvider[]>();
+  private readonly nativeStoreKeys = new Map<AgentProvider, string>();
   private readonly clients = new Map<AgentProvider, AgentClient>();
   private readonly providerAvailabilityCache = new Map<
     AgentProvider,
@@ -1697,6 +1744,7 @@ export class AgentManager {
   /** Agents whose session a switch is replacing. No turn, rewind or cancel may start on them. */
   private readonly providerSwitchReservations = new Set<string>();
   private readonly lifecycleMutationTails = new Map<string, LifecycleMutationTail>();
+  private readonly nativeArchiveTails = new Map<string, Promise<void>>();
   private readonly pendingAgentInitializations = new Map<string, Promise<ManagedAgent>>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly activeStopCancellations = new Map<string, ActiveStopCancellation>();
@@ -1837,6 +1885,7 @@ export class AgentManager {
 
     this.clients.clear();
     this.sessionStoreProviders.clear();
+    this.nativeStoreKeys.clear();
     for (const [provider, client] of Object.entries(input.clients)) {
       if (client) this.clients.set(provider, client);
     }
@@ -1847,6 +1896,7 @@ export class AgentManager {
         this.clients.get(provider)?.nativeSessionStoreKey?.() ??
         this.providerDefinitions.get(provider)?.nativeSessionStoreKey?.();
       if (!key) continue;
+      this.nativeStoreKeys.set(provider, key);
       const group = stores.get(key) ?? [];
       group.push(provider);
       stores.set(key, group);
@@ -3506,6 +3556,7 @@ export class AgentManager {
         workspaceId: input.workspaceId,
         providerImport: {
           history: importedEntries,
+          subagents: imported.providerSubagentEvents ?? [],
           assertWorkspaceActive: input.assertWorkspaceActive,
         },
         sessionMetrics: imported.sessionMetrics,
@@ -3514,12 +3565,6 @@ export class AgentManager {
         publishWhenReady: true,
       });
       this.syncAgentMcpTokenAfterLaunch(resolvedAgentId, providerLaunchConfig);
-      for (const update of await this.providerSubagents.applyBatch(
-        agent.id,
-        imported.providerSubagentEvents ?? [],
-      )) {
-        this.publishProviderSubagent(update);
-      }
       return agent;
     } finally {
       if (!handedToRegistration) {
@@ -3638,18 +3683,31 @@ export class AgentManager {
     );
   }
 
-  private assertSourceAgentCanSwitch(
-    agentId: string,
-    live: ActiveManagedAgent | null,
-    input: Pick<SwitchAgentProviderInput, "interruptRunning" | "clearPendingPermissions"> = {},
-  ): void {
+  private assertSourceAgentCanSwitch(params: {
+    agentId: string;
+    live: ActiveManagedAgent | null;
+    interruptRunning?: boolean;
+    clearPendingPermissions?: boolean;
+    allowedPendingPermissionIds?: ReadonlySet<string>;
+  }): void {
+    const {
+      agentId,
+      live,
+      interruptRunning,
+      clearPendingPermissions,
+      allowedPendingPermissionIds,
+    } = params;
     if (!live) return;
     const running = this.hasInFlightRun(agentId);
-    if (running && !input.interruptRunning) {
+    if (running && !interruptRunning) {
       throw new AgentTurnBusyError(`Cannot switch provider while agent ${agentId} is running`);
     }
-    const interruptClearsPermissions = running && input.clearPendingPermissions === true;
-    if (live.pendingPermissions.size > 0 && !interruptClearsPermissions) {
+    const hasBlockingPermission =
+      allowedPendingPermissionIds !== undefined
+        ? [...live.pendingPermissions.keys()].some((id) => !allowedPendingPermissionIds.has(id))
+        : live.pendingPermissions.size > 0;
+    const interruptClearsPermissions = running && clearPendingPermissions === true;
+    if (hasBlockingPermission && !interruptClearsPermissions) {
       throw new Error(
         `Cannot switch provider while agent ${agentId} has pending permission requests`,
       );
@@ -3664,7 +3722,7 @@ export class AgentManager {
     agentId: string,
     input: SwitchAgentProviderInput,
     storedRecord: StoredAgentRecord | null,
-  ): Promise<AgentClient> {
+  ): Promise<{ targetClient: AgentClient; allowedPendingPermissionIds: ReadonlySet<string> }> {
     if (storedRecord?.archivedAt) {
       throw new Error(`Agent is archived: ${agentId}`);
     }
@@ -3676,25 +3734,44 @@ export class AgentManager {
     if (input.toProvider === currentProvider) {
       throw new AgentAlreadyOnProviderError(agentId, input.toProvider);
     }
-    this.assertSourceAgentCanSwitch(agentId, live, input);
+    this.assertSourceAgentCanSwitch({
+      agentId,
+      live,
+      interruptRunning: input.interruptRunning,
+      clearPendingPermissions: input.clearPendingPermissions,
+    });
     this.requireEnabledProvider(input.toProvider);
     const targetClient = await this.requireAvailableClient({ provider: input.toProvider });
     // A turn or a permission request can arrive while the target is checked.
-    this.assertSourceAgentCanSwitch(agentId, live, input);
-    if (this.hasInFlightRun(agentId)) {
+    this.assertSourceAgentCanSwitch({
+      agentId,
+      live,
+      interruptRunning: input.interruptRunning,
+      clearPendingPermissions: input.clearPendingPermissions,
+    });
+    const wasRunning = this.hasInFlightRun(agentId);
+    // Snapshot only approvals already present before interrupting so a failed target launch keeps
+    // them answerable while any new request arriving during switch still blocks commit.
+    const allowedPendingPermissionIds =
+      wasRunning && input.clearPendingPermissions === true && live
+        ? new Set(live.pendingPermissions.keys())
+        : new Set<string>();
+    if (wasRunning) {
       await this.cancelAgentRunBefore(agentId, "switch");
     }
-    return targetClient;
+    return { targetClient, allowedPendingPermissionIds };
   }
 
-  private async ensureSourceAgentReadyForSwitch(
-    agentId: string,
-    scope: TimelineScope,
-    storedRecord: StoredAgentRecord | null,
-  ): Promise<ActiveManagedAgent | null> {
+  private async ensureSourceAgentReadyForSwitch(params: {
+    agentId: string;
+    scope: TimelineScope;
+    storedRecord: StoredAgentRecord | null;
+    allowedPendingPermissionIds: ReadonlySet<string>;
+  }): Promise<ActiveManagedAgent | null> {
+    const { agentId, scope, storedRecord, allowedPendingPermissionIds } = params;
     const existingLive = this.agents.get(agentId) ?? null;
     if (existingLive) {
-      this.assertSourceAgentCanSwitch(agentId, existingLive);
+      this.assertSourceAgentCanSwitch({ agentId, live: existingLive, allowedPendingPermissionIds });
       await this.settleOpenRewind(existingLive, { judge: false });
       return existingLive;
     }
@@ -3772,6 +3849,14 @@ export class AgentManager {
     await this.drainSessionEvents(agentId);
     await this.cancelRunningProviderSubagents(agentId);
     this.clearProviderBackgroundWork(agentId);
+    // Notify stream consumers and agent.permission.after hooks for approvals the source session
+    // did not report resolving during close (e.g. PluginAgentSession discards events on close).
+    this.resolvePendingPermissionsForAgent(
+      existingLive,
+      existingLive.provider,
+      undefined,
+      "Provider switched",
+    );
     await this.prepareAgentForClosure(existingLive, "provider switched");
   }
 
@@ -3859,8 +3944,17 @@ export class AgentManager {
 
     const scope: TimelineScope = { agentId };
     const storedRecord = this.registry ? await this.registry.get(agentId) : null;
-    const targetClient = await this.admitProviderSwitch(agentId, input, storedRecord);
-    const existingLive = await this.ensureSourceAgentReadyForSwitch(agentId, scope, storedRecord);
+    const { targetClient, allowedPendingPermissionIds } = await this.admitProviderSwitch(
+      agentId,
+      input,
+      storedRecord,
+    );
+    const existingLive = await this.ensureSourceAgentReadyForSwitch({
+      agentId,
+      scope,
+      storedRecord,
+      allowedPendingPermissionIds,
+    });
     const source = await this.extractSwitchSourceContext(agentId, existingLive, storedRecord);
     const targetConfig = buildSwitchTargetSessionConfig(input, source);
     const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
@@ -3917,7 +4011,7 @@ export class AgentManager {
 
       // Re-verify idle right before committing/closing the source session, then immediately
       // reserve exclusive switch admission without yielding so no turn or rewind can sneak in.
-      this.assertSourceAgentCanSwitch(agentId, existingLive);
+      this.assertSourceAgentCanSwitch({ agentId, live: existingLive, allowedPendingPermissionIds });
       this.providerSwitchReservations.add(agentId);
       reserved = true;
 
@@ -4161,7 +4255,8 @@ export class AgentManager {
 
       // Preserve existing labels and timeline during reload.
       handedToRegistration = true;
-      const registered = this.registerSession(session, storedConfig, agentId, {
+      // Awaited here so a failed registration reports the closed agent below.
+      const snapshot = await this.registerSession(session, storedConfig, agentId, {
         launchedOptions,
         labels: existing.labels,
         metadata: existing.metadata,
@@ -4178,15 +4273,13 @@ export class AgentManager {
         lastSettledTurnId: existing.lastSettledTurnId ?? null,
         attention: preservedAttention,
         restoring: true,
-      }).then((snapshot) => {
-        this.syncAgentMcpTokenAfterLaunch(agentId, providerLaunchConfig);
-        return snapshot;
       });
+      this.syncAgentMcpTokenAfterLaunch(agentId, providerLaunchConfig);
       return settleRewind
-        ? registered.then((snapshot) => this.settleRewindAfterResume(snapshot))
-        : registered.then((agent) => ({ agent, rewind: "none" as const }));
+        ? this.settleRewindAfterResume(snapshot)
+        : { agent: snapshot, rewind: "none" as const };
     } catch (error) {
-      if (closedExisting) {
+      if (closedExisting && !this.agents.has(agentId)) {
         this.emitClosedAgent(closedExisting);
       } else if (this.agents.get(agentId) === existing) {
         existing.lifecycle = "error";
@@ -4575,12 +4668,8 @@ export class AgentManager {
     }
   }
 
-  beginAgentArchive(agentId: string): () => void {
-    return this.awaitedAgents?.beginAgentArchive?.(agentId) ?? (() => undefined);
-  }
-
   /** Captures whether an agent currently has active work before archive/delete tears it down. */
-  capturePreClosureActiveState(agentId: string): PreClosureActiveState {
+  private capturePreClosureActiveState(agentId: string): PreClosureActiveState {
     const hasOwnNonQueueWork =
       this.hasInFlightRun(agentId) ||
       this.getAgentWaitingOn(agentId) > 0 ||
@@ -4621,16 +4710,31 @@ export class AgentManager {
     );
   }
 
+  /**
+   * Captures activity before dropping a pending resume, blocks new subscriptions while teardown
+   * runs, and always releases that guard. Shared by client archive and delete.
+   */
+  private async withTeardownGuard<T>(
+    agentId: string,
+    teardown: (preClosure: PreClosureActiveState) => Promise<T>,
+  ): Promise<T> {
+    const preClosure = this.capturePreClosureActiveState(agentId);
+    const releaseGuard = this.awaitedAgents?.beginAgentArchive?.(agentId);
+    try {
+      // First, so the resume cannot start while teardown waits.
+      await this.stopPendingResume(agentId);
+      return await teardown(preClosure);
+    } finally {
+      releaseGuard?.();
+    }
+  }
+
   async archiveAgentForClient(
     agentId: string,
     options?: { actorAgentId?: string; caller?: DaemonCaller },
   ): Promise<{ archivedAt: string }> {
-    return this.runAgentArchive(agentId, undefined, async () => {
-      const preClosure = this.capturePreClosureActiveState(agentId);
-      const releaseArchiveGuard = this.awaitedAgents?.beginAgentArchive?.(agentId);
-      try {
-        // First, so the resume cannot start while the steps below wait.
-        await this.stopPendingResume(agentId);
+    return this.runAgentArchive(agentId, undefined, () =>
+      this.withTeardownGuard(agentId, async (preClosure) => {
         if (this.getAgent(agentId)) {
           if (this.hasInFlightRun(agentId)) await this.cancelAgentRun(agentId);
           await this.clearAgentAttentionUnlocked(agentId).catch(() => undefined);
@@ -4639,10 +4743,8 @@ export class AgentManager {
           ...options,
           preClosure,
         });
-      } finally {
-        releaseArchiveGuard?.();
-      }
-    });
+      }),
+    );
   }
 
   private async runAgentArchive(
@@ -4718,7 +4820,7 @@ export class AgentManager {
     const { archivedAt } = archivedRecord;
     agent.updatedAt = new Date(archivedRecord.updatedAt);
     await this.closeAgentRuntime(agentId, undefined, { caller: options?.caller });
-    await this.syncNativeArchiveState(stored, "archive");
+    await this.archiveNativeSessions(stored);
     // The history and provider children stay: an archived chat reads them without its provider.
     this.paseoToolPolicies.delete(agentId);
 
@@ -5612,7 +5714,7 @@ export class AgentManager {
       caller: options?.caller,
     });
 
-    await this.syncNativeArchiveState(record, "archive");
+    await this.archiveNativeSessions(record);
 
     this.paseoToolPolicies.delete(agentId);
     this.detachPluginTools(agentId);
@@ -5659,16 +5761,17 @@ export class AgentManager {
 
     let nextRecord: StoredAgentRecord;
     try {
-      await this.syncNativeArchiveState(record, "restore");
-
-      nextRecord = {
-        ...record,
-        ...(updates?.workspaceId ? { workspaceId: updates.workspaceId } : {}),
-        ...(updates?.labels ? { labels: applyRecordPatch(record.labels, updates.labels) } : {}),
-        archivedAt: null,
-        updatedAt: new Date().toISOString(),
-      };
-      await registry.upsert(nextRecord);
+      nextRecord = await this.restoreNativeSessions(record, async () => {
+        const restored = {
+          ...record,
+          ...(updates?.workspaceId ? { workspaceId: updates.workspaceId } : {}),
+          ...(updates?.labels ? { labels: applyRecordPatch(record.labels, updates.labels) } : {}),
+          archivedAt: null,
+          updatedAt: new Date().toISOString(),
+        };
+        await registry.upsert(restored);
+        return restored;
+      });
     } catch (error) {
       if (closedAgent) {
         this.emitState(closedAgent, { persist: "changes" });
@@ -6054,8 +6157,11 @@ export class AgentManager {
       this.pendingSubmittedPromptKey(agentId, options.clientMessageId),
       {
         agentId,
-        displayText: submittedPromptText(effectivePrompt),
-        providerPromptText: renderProviderPromptText(effectivePrompt),
+        displayText: resolveProjectedProviderPromptText(submittedPromptText(effectivePrompt))
+          .fallback,
+        providerPromptText: resolveProjectedProviderPromptText(
+          renderProviderPromptText(effectivePrompt),
+        ).fallback,
         authorsByMessageId: options.authorsByMessageId,
       },
     );
@@ -6817,21 +6923,21 @@ export class AgentManager {
 
   private async runQueuedMutation<T>(
     tails: Map<string, Promise<void>>,
-    agentId: string,
+    key: string,
     operation: () => Promise<T>,
   ): Promise<T> {
-    const previous = tails.get(agentId) ?? Promise.resolve();
+    const previous = tails.get(key) ?? Promise.resolve();
     const run = previous.catch(() => undefined).then(operation);
     const tail = run.then(
       () => undefined,
       () => undefined,
     );
-    tails.set(agentId, tail);
+    tails.set(key, tail);
     try {
       return await run;
     } finally {
-      if (tails.get(agentId) === tail) {
-        tails.delete(agentId);
+      if (tails.get(key) === tail) {
+        tails.delete(key);
       }
     }
   }
@@ -7113,14 +7219,14 @@ export class AgentManager {
 
     try {
       const result = await agent.session.respondToPermission(requestId, response);
-      agent.pendingPermissions.delete(requestId);
+      this.removePendingPermission(agent, requestId);
 
       try {
         await this.refreshSessionState(agent);
       } catch {
         // Ignore refresh errors - state sync after permission approval is best effort.
       }
-      agent.pendingPermissions.delete(requestId);
+      this.removePendingPermission(agent, requestId);
 
       this.touchUpdatedAt(agent);
       await this.persistAndEmitState(agent);
@@ -7258,6 +7364,8 @@ export class AgentManager {
       }
     }
 
+    const interruptedTurnId =
+      agent.activeForegroundTurnId ?? this.runs.getTurnId(agentId) ?? undefined;
     const interruptAcknowledged = await this.interruptSession({
       session: agent.session,
       agentId,
@@ -7279,8 +7387,16 @@ export class AgentManager {
       await this.forceSettleTimedOutRun(agent, run);
     }
 
-    if (agent.pendingPermissions.size > 0) {
-      this.resolvePendingPermissionsForAgent(agent, agent.provider, undefined, "Interrupted");
+    if (
+      interruptedTurnId &&
+      this.resolvePendingPermissionsForAgent(
+        agent,
+        agent.provider,
+        undefined,
+        "Interrupted",
+        interruptedTurnId,
+      )
+    ) {
       this.touchUpdatedAt(agent);
       this.emitState(agent);
     }
@@ -7696,6 +7812,38 @@ export class AgentManager {
     return submittedRow.providerMessageId;
   }
 
+  /** Keep close, record deletion and history deletion in one lane with opens and metadata edits. */
+  async deleteAgent(agentId: string, options?: { caller?: DaemonCaller }): Promise<void> {
+    await this.runLifecycleMutation(agentId, () => {
+      const registry = this.requireRegistry();
+      return this.withTeardownGuard(agentId, async (preClosure) => {
+        const live = this.getAgent(agentId);
+        const known = live ?? (await registry.get(agentId));
+        // Preserve the last durable record across close, including while the provider is draining.
+        registry.beginDelete(agentId);
+        try {
+          if (live) await this.closeAgentRuntime(agentId, undefined, { caller: options?.caller });
+          // The record and timeline queues drain their own writes. A global flush here could
+          // wait on work queued behind this lifecycle mutation.
+          await this.discardRetainedAgentState(agentId, registry);
+        } finally {
+          registry.abandonDelete(agentId);
+        }
+        if (known) {
+          await this.notifyAgentRemoved(
+            {
+              id: known.id,
+              workspaceId: known.workspaceId,
+              internal: known.internal,
+              title: ("lifecycle" in known ? known.config.title : known.title) ?? null,
+            },
+            preClosure,
+          );
+        }
+      });
+    });
+  }
+
   async deleteAgentState(agentId: string): Promise<void> {
     await this.discardRetainedAgentState(agentId);
   }
@@ -8058,6 +8206,14 @@ export class AgentManager {
             : options,
       });
 
+      // Children a session replayed are history too, so they are stored before the agent is
+      // published: a failure leaves it unregistered, and no live event can get there first.
+      const replayedChildren = await this.providerSubagents.applyHistory(
+        resolvedAgentId,
+        replayedSubagentEvents(session, timelineInit.kind, options.providerImport),
+        { settleRunning: true },
+      );
+
       // Archive enumerates live agents before marking the workspace archived.
       // Check after history replay, immediately before the agent becomes visible.
       if (options.providerImport) {
@@ -8096,6 +8252,9 @@ export class AgentManager {
       await this.persistSnapshot(managed);
       this.assertAgentRegistrationActive(managed);
       this.emitState(managed, { persist: "changes" });
+      for (const update of replayedChildren) {
+        this.publishProviderSubagent(update);
+      }
       this.subscribeToSession(managed);
       for (const request of heldRequests) {
         const { provider } = request;
@@ -8365,6 +8524,7 @@ export class AgentManager {
       commands: undefined,
       currentModeId: null,
       pendingPermissions: new Map<string, AgentPermissionRequest>(),
+      pendingPermissionTurnIds: new Map<string, string>(),
       bufferedPermissionResolutions: new Map(),
       inFlightPermissionResponses: new Set(),
       policyAnsweredPermissions: new Set(),
@@ -8424,6 +8584,7 @@ export class AgentManager {
       turnCallers: new Map(),
       permissionCallers: new Map(),
       pendingPermissions: new Map(),
+      pendingPermissionTurnIds: new Map(),
       bufferedPermissionResolutions: new Map(),
       inFlightPermissionResponses: new Set(),
       policyAnsweredPermissions: new Set(),
@@ -8434,8 +8595,12 @@ export class AgentManager {
     };
   }
 
-  private async discardRetainedAgentState(agentId: string): Promise<void> {
-    const removed = await this.providerSubagents.deleteParent(agentId);
+  private async discardRetainedAgentState(agentId: string, registry?: AgentStorage): Promise<void> {
+    const removed = registry
+      ? await registry.remove(agentId, (deleteRecord) =>
+          this.providerSubagents.deleteParent(agentId, deleteRecord),
+        )
+      : await this.providerSubagents.deleteParent(agentId);
     this.discardRuntimeState(agentId);
     for (const event of removed) this.publishProviderSubagent(event);
   }
@@ -8819,9 +8984,16 @@ export class AgentManager {
 
     try {
       const pending = agent.session.getPendingPermissions();
+      const pendingIds = new Set(pending.map((request) => request.id));
       agent.pendingPermissions = new Map(pending.map((request) => [request.id, request]));
+      for (const requestId of agent.pendingPermissionTurnIds.keys()) {
+        if (!pendingIds.has(requestId)) {
+          agent.pendingPermissionTurnIds.delete(requestId);
+        }
+      }
     } catch {
       agent.pendingPermissions.clear();
+      agent.pendingPermissionTurnIds.clear();
     }
 
     this.syncControls(agent);
@@ -9251,12 +9423,7 @@ export class AgentManager {
         });
         return undefined;
       case "permission_requested":
-        return this.onStreamPermissionRequested({
-          agent,
-          event,
-          options,
-          flags,
-        });
+        return this.onStreamPermissionRequested({ agent, event, eventTurnId, options, flags });
       case "permission_resolved":
         this.onStreamPermissionResolved({ agent, event, eventTurnId, options, flags });
         return undefined;
@@ -9375,7 +9542,13 @@ export class AgentManager {
       agent.lifecycle = "error";
     }
     agent.lastError = event.error;
-    this.resolvePendingPermissionsForAgent(agent, event.provider, options, "Turn failed");
+    this.resolvePendingPermissionsForAgent(
+      agent,
+      event.provider,
+      options,
+      "Turn failed",
+      eventTurnId,
+    );
     await this.appendSystemErrorTimelineMessage(
       agent,
       event.provider,
@@ -9410,7 +9583,13 @@ export class AgentManager {
     );
     if (terminalDisposition === "stale") return;
     agent.lastError = agent.historySaveError;
-    this.resolvePendingPermissionsForAgent(agent, event.provider, options, "Interrupted");
+    this.resolvePendingPermissionsForAgent(
+      agent,
+      event.provider,
+      options,
+      "Interrupted",
+      eventTurnId,
+    );
   }
 
   private onStreamTurnStarted(params: {
@@ -9458,10 +9637,11 @@ export class AgentManager {
   private async onStreamPermissionRequested(params: {
     agent: ActiveManagedAgent;
     event: Extract<AgentStreamEvent, { type: "permission_requested" }>;
+    eventTurnId: string | undefined;
     options: HandleStreamEventOptions | undefined;
     flags: StreamEventFlags;
   }): Promise<void> {
-    const { agent, event, options, flags } = params;
+    const { agent, event, eventTurnId, options, flags } = params;
     if (!options?.fromHistory && (await this.answerWithToolPolicy(agent, event.request))) {
       flags.shouldDispatchEvent = false;
       flags.shouldNotifyWaiters = false;
@@ -9474,7 +9654,7 @@ export class AgentManager {
     }
 
     const hadPendingPermissions = agent.pendingPermissions.size > 0;
-    agent.pendingPermissions.set(event.request.id, event.request);
+    this.setPendingPermission(agent, event.request, eventTurnId);
     this.refreshSessionPersistence(agent);
     if (!hadPendingPermissions && raisesAttention(agent)) {
       this.broadcastAgentAttention(agent, "permission");
@@ -9582,7 +9762,9 @@ export class AgentManager {
     const held = Array.from(agent.pendingPermissions.values()).filter(
       (request) => answerFromToolPolicy(agent.config.toolPolicy, request) !== null,
     );
-    for (const request of held) agent.pendingPermissions.delete(request.id);
+    for (const request of held) {
+      this.removePendingPermission(agent, request.id);
+    }
     return held;
   }
 
@@ -9608,7 +9790,7 @@ export class AgentManager {
     flags: StreamEventFlags;
   }): void {
     const { agent, event, eventTurnId, options, flags } = params;
-    agent.pendingPermissions.delete(event.requestId);
+    this.removePendingPermission(agent, event.requestId);
     this.refreshSessionPersistence(agent);
     if (agent.policyAnsweredPermissions.delete(event.requestId)) {
       agent.permissionCallers.delete(event.requestId);
@@ -9649,14 +9831,56 @@ export class AgentManager {
     return undefined;
   }
 
+  private setPendingPermission(
+    agent: ActiveManagedAgent,
+    request: AgentPermissionRequest,
+    turnId: string | undefined,
+  ): void {
+    agent.pendingPermissions.set(request.id, request);
+    if (turnId) {
+      agent.pendingPermissionTurnIds.set(request.id, turnId);
+    } else {
+      agent.pendingPermissionTurnIds.delete(request.id);
+    }
+  }
+
+  private removePendingPermission(agent: ActiveManagedAgent, requestId: string): void {
+    agent.pendingPermissions.delete(requestId);
+    agent.pendingPermissionTurnIds.delete(requestId);
+  }
+
   private resolvePendingPermissionsForAgent(
     agent: ActiveManagedAgent,
     provider: AgentProvider,
     options: { fromHistory?: boolean } | undefined,
     message: string,
-  ): void {
+    turnId?: string,
+  ): boolean {
+    let providerPendingIds: Set<string> | null = null;
+    if (turnId !== undefined && !options?.fromHistory) {
+      try {
+        providerPendingIds = new Set(
+          agent.session.getPendingPermissions().map((request) => request.id),
+        );
+      } catch {
+        providerPendingIds = null;
+      }
+    }
+    let resolvedAny = false;
     for (const [requestId] of agent.pendingPermissions) {
-      agent.pendingPermissions.delete(requestId);
+      const ownedByTurn =
+        turnId === undefined || agent.pendingPermissionTurnIds.get(requestId) === turnId;
+      // Providers that omit turnId on permission_requested (e.g. Codex) may clear approvals
+      // silently on turn failure/cancel without emitting permission_resolved.
+      const droppedByProvider =
+        providerPendingIds !== null &&
+        !providerPendingIds.has(requestId) &&
+        !agent.inFlightPermissionResponses.has(requestId);
+      if (!ownedByTurn && !droppedByProvider) {
+        continue;
+      }
+      resolvedAny = true;
+      this.removePendingPermission(agent, requestId);
       const caller = this.consumePermissionCaller(agent, requestId);
       if (!options?.fromHistory) {
         this.dispatchStream(
@@ -9671,6 +9895,7 @@ export class AgentManager {
         );
       }
     }
+    return resolvedAny;
   }
 
   private async recordAndDispatchTimelineItem(
@@ -9862,7 +10087,9 @@ export class AgentManager {
       clientMessageId,
       ...(images.length > 0 && !perMessageImages ? { images } : {}),
     });
-    const providerPromptText = options?.providerPromptText ?? renderProviderPromptText(prompt);
+    const resolvedProviderPromptText = resolveProjectedProviderPromptText(
+      options?.providerPromptText ?? renderProviderPromptText(prompt),
+    );
     const writes: Promise<void>[] = [];
     for (const item of items) {
       // Human attempts stay in history on rejection; delivery notifications require acceptance.
@@ -9874,10 +10101,20 @@ export class AgentManager {
         perMessageImages,
         authorsByMessageId: options?.authorsByMessageId,
       });
+      const rowClientMessageId =
+        submittedItem.type === "user_message"
+          ? (submittedItem.clientMessageId ?? submittedItem.messageId)
+          : undefined;
+      const rowProviderPromptText =
+        (rowClientMessageId
+          ? resolvedProviderPromptText.byMessageId.get(rowClientMessageId)
+          : undefined) ?? resolvedProviderPromptText.fallback;
       writes.push(
         this.recordSubmittedPromptItem(agent, submittedItem, {
           ...options,
-          ...(submittedItem.type === "user_message" ? { providerPromptText } : {}),
+          ...(submittedItem.type === "user_message"
+            ? { providerPromptText: rowProviderPromptText }
+            : {}),
           ...(outcome === "rejected" ? { rejected: true } : {}),
         }),
       );
@@ -10701,56 +10938,144 @@ export class AgentManager {
     return client;
   }
 
-  /** Archives or restores every native session the chat used, including those from before provider switches. */
-  private async syncNativeArchiveState(
+  private resolveNativeArchiveTargets(
     record: Pick<StoredAgentRecord, "provider" | "persistence" | "previousSessions">,
-    state: "archive" | "restore",
-  ): Promise<void> {
-    await this.syncNativeSessionArchiveState(record.provider, record.persistence, state);
+  ): NativeArchiveTarget[] {
+    const targets: NativeArchiveTarget[] = [];
+    const add = (
+      provider: AgentProvider,
+      handle: AgentPersistenceHandle,
+      role: NativeArchiveTarget["role"],
+    ) => {
+      const nativeSessionId = handle.nativeHandle ?? handle.sessionId;
+      const storeKey = this.nativeStoreKeys.get(provider);
+      targets.push({
+        provider,
+        handle,
+        nativeSessionId,
+        storeKey,
+        lockKey: storeKey ? JSON.stringify([storeKey, nativeSessionId]) : undefined,
+        wasEnabled: this.clients.has(provider),
+        role,
+      });
+    };
+    if (record.persistence) add(record.provider, record.persistence, "current");
     for (const previous of record.previousSessions ?? []) {
-      // The current session decides whether the chat restores. An old session whose
-      // native files are gone must not keep the whole chat archived.
-      try {
-        await this.syncNativeSessionArchiveState(previous.provider, previous, state);
-      } catch (error) {
-        this.logger.warn(
-          { error, provider: previous.provider, sessionId: previous.sessionId },
-          `Failed to ${state} previous native session (best-effort)`,
-        );
-      }
+      add(previous.provider, previous, "previous");
     }
+    return targets;
   }
 
-  private async syncNativeSessionArchiveState(
-    provider: AgentProvider,
-    persistence: AgentPersistenceHandle | null | undefined,
+  private isNativeArchiveTargetUnchanged(target: NativeArchiveTarget): boolean {
+    return (
+      this.nativeStoreKeys.get(target.provider) === target.storeKey &&
+      this.clients.has(target.provider) === target.wasEnabled
+    );
+  }
+
+  private withNativeArchiveLocks<T>(
+    targets: readonly NativeArchiveTarget[],
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    // Different agents can own one native thread. Keep the archive owner check and RPC
+    // mutually exclusive with restoring that thread and publishing its active owner.
+    // Provider switches can leave the same threads in opposite orders or repeat one;
+    // acquire distinct keys in ascending order so overlapping calls cannot deadlock.
+    const keys = new Set<string>();
+    for (const target of targets) {
+      if (target.lockKey) keys.add(target.lockKey);
+    }
+    let run = operation;
+    for (const key of [...keys].toSorted().toReversed()) {
+      const inner = run;
+      run = () => this.runQueuedMutation(this.nativeArchiveTails, key, inner);
+    }
+    return run();
+  }
+
+  /** Archives every native session the chat used, including those from before provider switches. */
+  private async archiveNativeSessions(
+    record: Pick<StoredAgentRecord, "provider" | "persistence" | "previousSessions">,
+  ): Promise<void> {
+    const targets = this.resolveNativeArchiveTargets(record);
+    await this.withNativeArchiveLocks(targets, async () => {
+      for (const target of targets) {
+        await this.syncNativeSessionArchiveTarget(target, "archive");
+      }
+    });
+  }
+
+  /**
+   * Restores every native session the chat used and runs `commit` inside the same native-thread
+   * locks so a concurrent archive cannot observe a stale archived owner.
+   */
+  private async restoreNativeSessions<T>(
+    record: Pick<StoredAgentRecord, "provider" | "persistence" | "previousSessions">,
+    commit: () => Promise<T>,
+  ): Promise<T> {
+    const targets = this.resolveNativeArchiveTargets(record);
+    const allTargetsUnchanged = () =>
+      targets.every((target) => this.isNativeArchiveTargetUnchanged(target));
+    return this.withNativeArchiveLocks(targets, async () => {
+      for (const target of targets) {
+        if (!allTargetsUnchanged()) {
+          throw new Error("Native session store changed during restore. Retry the operation.");
+        }
+        await this.syncNativeSessionArchiveTarget(target, "restore");
+      }
+      if (!allTargetsUnchanged()) {
+        throw new Error("Native session store changed during restore. Retry the operation.");
+      }
+      return commit();
+    });
+  }
+
+  private async syncNativeSessionArchiveTarget(
+    target: NativeArchiveTarget,
     state: "archive" | "restore",
   ): Promise<void> {
-    if (!persistence) return;
-    const client = this.clients.get(provider);
+    if (!this.isNativeArchiveTargetUnchanged(target)) return;
+    const client = this.clients.get(target.provider);
     const sync =
       state === "archive" ? client?.archiveNativeSession : client?.unarchiveNativeSession;
     if (!sync) return;
     if (state === "restore") {
-      await sync.call(client, persistence);
+      if (target.role === "current") {
+        await sync.call(client, target.handle);
+        return;
+      }
+      // The current session decides whether the chat restores. An old session whose
+      // native files are gone must not keep the whole chat archived.
+      try {
+        await sync.call(client, target.handle);
+      } catch (error) {
+        this.logger.warn(
+          { error, provider: target.provider, sessionId: target.handle.sessionId },
+          "Failed to restore previous native session (best-effort)",
+        );
+      }
       return;
     }
     try {
       // Both archive paths have already marked this owner archived. Older imports
       // may still reference the same native thread through another profile.
-      const providers = this.getSessionStoreProviders(provider);
-      if (providers.length > 1 && this.registry) {
+      if (target.storeKey && this.registry) {
         const owners = await this.registry.listByProviderSession(
-          providers,
-          persistence.nativeHandle ?? persistence.sessionId,
+          this.getSessionStoreProviders(target.provider),
+          target.nativeSessionId,
+          { includePreviousSessions: true },
         );
         if (owners.some((owner) => !owner.archivedAt)) return;
       }
-      await sync.call(client, persistence);
+      if (this.isNativeArchiveTargetUnchanged(target)) {
+        await sync.call(client, target.handle);
+      }
     } catch (error) {
       this.logger.warn(
-        { error, provider, sessionId: persistence.sessionId },
-        "Failed to archive native session (best-effort)",
+        { error, provider: target.provider, sessionId: target.handle.sessionId },
+        target.role === "previous"
+          ? "Failed to archive previous native session (best-effort)"
+          : "Failed to archive native session (best-effort)",
       );
     }
   }

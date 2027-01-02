@@ -201,6 +201,27 @@ function isCodexAlreadyUnarchivedError(error: unknown, threadId: string): boolea
   return message === expected || message === `failed to unarchive thread: ${expected}`;
 }
 
+function isActiveCodexThreadStatus(response: unknown): boolean {
+  const status = toObjectRecord(toObjectRecord(toObjectRecord(response)?.thread)?.status);
+  return status?.type === "active";
+}
+
+function readActiveCodexTurnId(response: unknown): string | null {
+  const turns = toObjectRecord(toObjectRecord(response)?.thread)?.turns;
+  if (!Array.isArray(turns)) return null;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = toObjectRecord(turns[i]);
+    if (
+      (turn?.status === "inProgress" || turn?.status === "in_progress") &&
+      typeof turn.id === "string" &&
+      turn.id.length > 0
+    ) {
+      return turn.id;
+    }
+  }
+  return null;
+}
+
 const TURN_START_TIMEOUT_MS = 90 * 1000;
 const TURN_IDENTIFICATION_WAIT_MS = 2_000;
 // `turn/interrupt` ends a turn but leaves the shell commands it started running.
@@ -4099,6 +4120,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   // events only to those connections, even when another one already loaded the thread.
   private attachedThreadId: string | null = null;
   private acceptedTurnId: string | null = null;
+  private foregroundSettlementCount = 0;
   private currentTurnId: string | null = null;
   private turnPromptOutcome: "unobserved" | "accepted" | { rejection: string } = "unobserved";
   private pendingForegroundTurnIdentification: {
@@ -5021,11 +5043,59 @@ export class CodexAppServerAgentSession implements AgentSession {
     threadId: string,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const settlements = this.foregroundSettlementCount;
     const response = await client.request("thread/resume", params);
     this.attachedThreadId = threadId;
     this.rememberResolvedSandboxPolicy(response);
     this.rememberRestoredCollaborationMode(response);
     this.applyImportedThreadSettings(response);
+    await this.restoreActiveTurnFromResume(client, threadId, response, settlements);
+  }
+
+  private async restoreActiveTurnFromResume(
+    client: CodexAppServerClient,
+    threadId: string,
+    resumeResponse: unknown,
+    settlements: number,
+  ): Promise<void> {
+    if (
+      this.closed ||
+      this.client !== client ||
+      this.currentTurnId !== null ||
+      this.activeForegroundTurnId !== null ||
+      this.pendingForegroundStart !== null
+    ) {
+      return;
+    }
+    let activeTurnId = readActiveCodexTurnId(resumeResponse);
+    if (!activeTurnId) {
+      if (!isActiveCodexThreadStatus(resumeResponse)) return;
+      let readResponse: unknown;
+      try {
+        readResponse = await client.request("thread/read", { threadId, includeTurns: true });
+      } catch (error) {
+        this.logger.debug(
+          { error, threadId },
+          "Failed to inspect active Codex thread turns after resume",
+        );
+        return;
+      }
+      if (
+        this.closed ||
+        this.client !== client ||
+        this.currentThreadId !== threadId ||
+        this.currentTurnId !== null ||
+        this.activeForegroundTurnId !== null ||
+        this.pendingForegroundStart !== null
+      ) {
+        return;
+      }
+      activeTurnId = readActiveCodexTurnId(readResponse);
+    }
+    if (!activeTurnId || settlements !== this.foregroundSettlementCount) return;
+    this.currentTurnId = activeTurnId;
+    this.activeForegroundTurnId = this.createTurnId();
+    this.emitEvent({ type: "turn_started", provider: CODEX_PROVIDER });
   }
 
   private rememberRestoredCollaborationMode(response: unknown): void {
@@ -7900,6 +7970,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private clearForegroundTurnFields(): void {
+    this.foregroundSettlementCount++;
     this.activeForegroundTurnId = null;
     this.pendingSubmissions = [];
     this.acceptedTurnId = null;
@@ -9002,6 +9073,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     const persistOptions = readCodexMcpElicitationPersistOptions(parsed._meta);
     const requestId = `permission-${randomUUID()}`;
     const mcp = readCodexMcpToolApproval(parsed.serverName, parsed._meta);
+    const input = buildCodexMcpElicitationInput({
+      mode: parsed.mode,
+      requestedSchema: parsed.requestedSchema,
+      url: parsed.url,
+    });
     const request: AgentPermissionRequest = {
       id: requestId,
       provider: CODEX_PROVIDER,
@@ -9010,11 +9086,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       kind: "tool",
       title: `MCP approval: ${parsed.serverName}`,
       description: parsed.message,
-      input: {
-        mode: parsed.mode,
-        requestedSchema: parsed.requestedSchema ?? null,
-        url: parsed.url ?? null,
-      },
+      ...(input ? { input } : {}),
       metadata: {
         threadId: parsed.threadId,
         turnId: parsed.turnId ?? null,
@@ -9047,6 +9119,58 @@ const CodexMcpToolApprovalMetaSchema = z.object({
 function readCodexMcpToolApproval(server: string, meta: unknown): McpToolIdentity | undefined {
   const approval = CodexMcpToolApprovalMetaSchema.safeParse(meta).data;
   return approval ? { server, tool: approval.tool_name } : undefined;
+}
+
+function isEmptyCodexMcpElicitationSchema(schema: unknown): boolean {
+  if (schema == null) {
+    return true;
+  }
+  const record = toObjectRecord(schema);
+  if (!record) {
+    return false;
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "$schema") {
+      if (typeof value !== "string") return false;
+      continue;
+    }
+    if (key === "type") {
+      if (value !== "object") return false;
+      continue;
+    }
+    if (key === "properties") {
+      const properties = toObjectRecord(value);
+      if (!properties || Object.keys(properties).length > 0) return false;
+      continue;
+    }
+    if (key === "required") {
+      if (!Array.isArray(value) || value.length > 0) return false;
+      continue;
+    }
+    if (key === "additionalProperties") {
+      if (value !== false) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Codex wraps fieldless MCP tool approvals in an empty form elicitation; omit that boilerplate. */
+function buildCodexMcpElicitationInput(params: {
+  mode: "form" | "openai/form";
+  requestedSchema?: unknown;
+  url?: string;
+}): AgentPermissionRequest["input"] {
+  const url = params.url?.trim() || null;
+  if (url === null && isEmptyCodexMcpElicitationSchema(params.requestedSchema)) {
+    return undefined;
+  }
+  return {
+    mode: params.mode,
+    requestedSchema: params.requestedSchema ?? null,
+    url,
+  };
 }
 
 const CODEX_INSTALL_URL = "https://developers.openai.com/codex/cli";

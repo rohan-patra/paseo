@@ -8,10 +8,12 @@ import type {
   ProviderInstallationLaunch,
   ProviderPermissionResponse,
   ProviderPersistence,
+  ProviderTimelineItem,
   ProviderUpdateReport,
 } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
 import { createGrokInstallation } from "./installation.js";
+import { resolveGrokContextWindow, resolveGrokModelSelection } from "./models.js";
 import { attachGrokSessionCleanup, createGrokProvider } from "./provider.js";
 import { checkGrokStatus } from "./status.js";
 import { createGrokTurnUsage } from "./turn-usage.js";
@@ -62,6 +64,12 @@ interface FakeGrok {
   promptResult?: { stopReason: string; _meta?: unknown };
   /** Sequential `session/prompt` results for multi-turn tests (falls back to `promptResult`). */
   promptResults?: Array<{ stopReason: string; _meta?: unknown }>;
+  /** Notifications sent before the first `session/set_model` for a model answers. */
+  modelSwitches?: Record<string, Array<{ method: string; params: unknown }>>;
+  /** Emit grok 2.0.31's post-reply `model_changed` and `config_option_update` echoing `_meta.contextWindow`. */
+  echoSetModelNotifications?: boolean;
+  /** Error returned by `session/set_model`. */
+  setModelError?: { code: number; message: string };
   /** Reply to `_x.ai/interject`; omitted means unknown method. */
   interject?: { result: unknown } | { error: { code: number; message: string } };
   /** Per-session setup and replies keyed by `sessionId` for `session/load`. */
@@ -180,10 +188,13 @@ function fakeGrokSource(grok: FakeGrok): string {
             availableCommands: [
               { name: "compact", description: "Compact the conversation" },
               { name: "deep-research", description: "Research a topic" },
+              { name: "workflow", description: "Run a workflow" },
+              { name: "custom-skill", description: "A custom skill" },
             ],
           });
         } else if (method === "session/load") {
           activeSessionId = params.sessionId;
+          if (grok.modelsUpdate) send({ method: "_x.ai/models/update", params: grok.modelsUpdate });
           const custom = sessionFor(params.sessionId);
           for (const note of custom?.replay ?? []) send(note);
           reply({
@@ -196,6 +207,45 @@ function fakeGrokSource(grok: FakeGrok): string {
         } else if (method === "_x.ai/interject" && grok.interject) {
           if ("error" in grok.interject) fail(grok.interject.error);
           else reply(grok.interject.result);
+        } else if (method === "session/set_model") {
+          if (grok.setModelError) return fail(grok.setModelError);
+          for (const note of grok.modelSwitches?.[params.modelId] ?? []) send(note);
+          delete grok.modelSwitches?.[params.modelId];
+          reply({});
+          if (grok.echoSetModelNotifications) {
+            send({
+              method: "_x.ai/session_notification",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "model_changed",
+                  model_id: params.modelId,
+                  ...(params._meta?.contextWindow
+                    ? { context_window_selection: params._meta.contextWindow }
+                    : {}),
+                },
+              },
+            });
+            send({
+              method: "session/update",
+              params: {
+                sessionId: params.sessionId,
+                update: {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: params.modelId,
+                      options: [{ value: params.modelId, name: params.modelId }],
+                    },
+                  ],
+                },
+              },
+            });
+          }
         } else if (method === "session/prompt") {
           if (grok.promptError) return fail(grok.promptError);
           for (const body of grok.toolUpdates ?? []) update(activeSessionId, body);
@@ -326,12 +376,16 @@ async function connect(grok: FakeGrok, env: Record<string, string> = {}) {
   }
   async function open({
     sessionId = "session",
+    model,
     mode,
+    systemPrompt,
     persistence,
     history = "skip",
   }: {
     sessionId?: string;
+    model?: string;
     mode?: string;
+    systemPrompt?: string;
     persistence?: ProviderPersistence;
     history?: "replay" | "skip";
   } = {}) {
@@ -339,31 +393,72 @@ async function connect(grok: FakeGrok, env: Record<string, string> = {}) {
       type: "session.open",
       requestId: `open-${sessionId}`,
       sessionId,
-      config: { cwd: directory, env: {}, mcpServers: {}, settings: {}, mode, persist: false },
+      config: {
+        cwd: directory,
+        env: {},
+        mcpServers: {},
+        settings: {},
+        model,
+        mode,
+        systemPrompt,
+        persist: false,
+      },
       persistence,
       history,
     });
     await until("session.ready", (event) => event.sessionId === sessionId);
   }
+  let prompts = 0;
   async function startPrompt(sessionId = "session") {
+    prompts += 1;
     await connection.send({
       type: "session.prompt",
       sessionId,
       prompt: {
-        clientMessageId: `message-${sessionId}`,
+        clientMessageId: `message-${sessionId}-${prompts}`,
         delivery: "auto",
         input: { type: "message", content: [{ type: "text", text: "hello" }] },
       },
     });
   }
   async function prompt(sessionId = "session") {
+    const earlier = events.length;
     await startPrompt(sessionId);
     return until(
       "session.turn",
-      (event) => event.sessionId === sessionId && event.state !== "started",
+      (event) =>
+        event.sessionId === sessionId &&
+        event.state !== "started" &&
+        events.indexOf(event) >= earlier,
     );
   }
-  return { connection, directory, events, until, discover, open, startPrompt, prompt };
+  async function promptAfterFailure(sessionId = "session") {
+    const turnDone = new Promise<Extract<ProviderEvent, { type: "session.turn" }>>((resolve) => {
+      const stop = connection.onEvent((event) => {
+        if (
+          event.type === "session.turn" &&
+          event.sessionId === sessionId &&
+          event.state !== "started"
+        ) {
+          stop();
+          resolve(event);
+        }
+      });
+    });
+    await startPrompt(sessionId);
+    return turnDone;
+  }
+  return {
+    connection,
+    directory,
+    events,
+    until,
+    discover,
+    open,
+    startPrompt,
+    prompt,
+    promptAfterFailure,
+  };
 }
 
 const grok5 = {
@@ -388,6 +483,8 @@ const grok47 = {
   _meta: { totalContextTokens: 256000 },
 };
 const router = { modelId: "default", name: "Auto" };
+/** Grok 5 running with its larger context window. */
+const extendedGrok5 = { ...grok5, _meta: { ...grok5._meta, totalContextTokens: 576000 } };
 
 describe("Grok Build registration", () => {
   it("is enabled by default and launches the unified CLI's ACP agent", () => {
@@ -463,7 +560,8 @@ describe("Grok Build catalog", () => {
     expect(catalog.models.map((model) => [model.id, model.contextWindowMaxTokens])).toEqual([
       ["default", undefined],
       ["grok-4.7", 256000],
-      ["grok-5-beta", 576000],
+      ["grok-5-beta", 256000],
+      ["grok-5-beta[576k]", 576000],
     ]);
     expect(catalog.models[1]).toMatchObject({ isDefault: true });
     expect(catalog.models[2]).toMatchObject({
@@ -476,6 +574,47 @@ describe("Grok Build catalog", () => {
         { id: "max", label: "Max" },
       ],
     });
+    expect(catalog.models[3]).toMatchObject({
+      label: "Grok 5 Beta 576k",
+      description: "Grok 5 Beta with 576k context window",
+      contextWindowMaxTokens: 576000,
+      defaultThinkingOptionId: "high",
+      thinkingOptions: [
+        { id: "minimal", label: "Minimal" },
+        { id: "high", label: "High", description: "Think longer", isDefault: true },
+        { id: "max", label: "Max" },
+      ],
+    });
+    expect(catalog.models[3]).not.toHaveProperty("isDefault");
+  });
+
+  it("deduplicates larger context windows, avoids suffix collisions, and uses 1M style labels", async () => {
+    const megaGrok = {
+      modelId: "grok-6",
+      name: "Grok 6",
+      _meta: {
+        totalContextTokens: 256000,
+        contextWindows: [1_000_000, 256000, 576000, 1_048_576, 1_000_000],
+      },
+    };
+    const session = await connect({
+      models: { currentModelId: "grok-6", availableModels: [grok47, megaGrok] },
+    });
+    const catalog = await session.discover();
+
+    expect(
+      catalog.models.map((model) => [model.id, model.label, model.contextWindowMaxTokens]),
+    ).toEqual([
+      ["grok-4.7", "Grok 4.7", 256000],
+      ["grok-6", "Grok 6", 256000],
+      ["grok-6[576k]", "Grok 6 576k", 576000],
+      ["grok-6[1m]", "Grok 6 1M", 1_000_000],
+      ["grok-6[1048576]", "Grok 6 1048576", 1_048_576],
+    ]);
+    expect(catalog.models[3]?.description).toBe("Grok 6 with 1M context window");
+    const baseModels = [{ id: "grok-6", label: "Grok 6", metadata: megaGrok._meta }];
+    expect(resolveGrokModelSelection("grok-6[1m]", baseModels)?.contextWindow).toBe(1_000_000);
+    expect(resolveGrokModelSelection("grok-6[1048576]", baseModels)?.contextWindow).toBe(1_048_576);
   });
 
   it("keeps the session's model list when the extension is unavailable", async () => {
@@ -536,8 +675,47 @@ describe("Grok Build catalog", () => {
     ]);
     expect(commands.commands.map((command) => [command.name, command.kind])).toEqual([
       ["compact", "command"],
-      ["deep-research", "skill"],
+      ["deep-research", "command"],
+      ["workflow", "command"],
+      ["custom-skill", "skill"],
     ]);
+  });
+
+  async function requestParams(directory: string, method: string): Promise<unknown> {
+    const entry = (await readLog(directory)).find((item) => item.method === method);
+    if (!entry) throw new Error(`Expected ACP request ${method}`);
+    return entry.params;
+  }
+
+  it("passes systemPrompt as _meta.rules on a new session", async () => {
+    const session = await connect({});
+    await session.open({ systemPrompt: "Follow repository rules." });
+
+    expect(await requestParams(session.directory, "session/new")).toMatchObject({
+      _meta: { rules: "Follow repository rules." },
+    });
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["whitespace-only", "   \n\t  "],
+  ])("omits _meta.rules when systemPrompt is %s", async (_case, systemPrompt) => {
+    const session = await connect({});
+    await session.open({ systemPrompt });
+
+    expect(await requestParams(session.directory, "session/new")).not.toHaveProperty("_meta.rules");
+  });
+
+  it("omits _meta.rules when reopening an existing session", async () => {
+    const session = await connect({});
+    await session.open({
+      systemPrompt: "Follow repository rules.",
+      persistence: { version: 1, data: { sessionId: "grok-session" } },
+    });
+
+    expect(await requestParams(session.directory, "session/load")).not.toHaveProperty(
+      "_meta.rules",
+    );
   });
 });
 
@@ -592,15 +770,17 @@ describe("Grok Build tool calls", () => {
   // Grok's tool call IDs contain a newline.
   const id = (name: string) => `call-${name}\nfc_0`;
 
-  async function rows(toolUpdates: unknown[]) {
+  async function timeline(toolUpdates: unknown[]) {
     const session = await connect({ toolUpdates });
     await session.open();
     await session.prompt();
-    const latest = new Map<string, unknown>();
-    for (const event of session.events) {
-      if (event.type === "timeline.item" && event.item.type === "tool_call") {
-        latest.set(event.item.callId, event.item);
-      }
+    return session.events.flatMap((event) => (event.type === "timeline.item" ? [event.item] : []));
+  }
+
+  async function rows(toolUpdates: unknown[]) {
+    const latest = new Map<string, Extract<ProviderTimelineItem, { type: "tool_call" }>>();
+    for (const item of await timeline(toolUpdates)) {
+      if (item.type === "tool_call") latest.set(item.callId, item);
     }
     return latest;
   }
@@ -737,6 +917,441 @@ describe("Grok Build tool calls", () => {
       },
     });
   });
+
+  it("advertises x.ai/bashOutputNoColor during initialize", async () => {
+    const session = await connect({});
+    await session.open();
+
+    const init = (await readLog(session.directory)).find((entry) => entry.method === "initialize");
+    expect(init?.params).toMatchObject({
+      clientCapabilities: { _meta: { "x.ai/bashOutputNoColor": true } },
+    });
+  });
+
+  it("marks a finished command with exit_code > 0 as failed with a concise error string", async () => {
+    const calls = await rows([...bashStart, bash("completed", 3, "boom\n")]);
+
+    expect(calls.get(id("bash"))).toMatchObject({
+      status: "failed",
+      error: "Command exited with code 3",
+      detail: { type: "shell", command: "false", output: "boom\n", exitCode: 3 },
+    });
+  });
+
+  it("replaces raw shell JSON error payloads with a concise exit-code error string", async () => {
+    const calls = await rows([
+      ...bashStart,
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("bash"),
+        status: "failed",
+        rawOutput: {
+          type: "Bash",
+          output_for_prompt: "stderr output\n",
+          exit_code: 2,
+          raw_bytes: [1, 2, 3],
+        },
+      },
+    ]);
+
+    expect(calls.get(id("bash"))).toMatchObject({
+      status: "failed",
+      error: "Command exited with code 2",
+      detail: { type: "shell", command: "false", output: "stderr output\n", exitCode: 2 },
+    });
+  });
+
+  it("leaves ANSI escapes untouched in shell output because bashOutputNoColor suppresses them upstream", async () => {
+    const ansi = "\u001B[31mred\u001B[0m\n";
+    const calls = await rows([...bashStart, bash("completed", 3, ansi)]);
+
+    expect(calls.get(id("bash"))).toMatchObject({
+      status: "failed",
+      error: "Command exited with code 3",
+      detail: { type: "shell", output: ansi, exitCode: 3 },
+    });
+  });
+
+  it("maps ListDir and glob results to search rows without duplicating filePaths into content", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("glob"),
+        kind: "other",
+        title: "Find files",
+        status: "completed",
+        rawInput: { target_directory: "*.txt" },
+        rawOutput: { type: "ListDir", Content: { content: "a.txt\r\ndel.txt\n" } },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("empty-glob"),
+        kind: "other",
+        title: "glob",
+        status: "completed",
+        rawInput: { pattern: "*.none" },
+        rawOutput: { type: "ListDir", Content: { content: "" } },
+      },
+    ]);
+
+    const glob = calls.get(id("glob"));
+    expect(glob?.detail).toEqual({
+      type: "search",
+      toolName: "glob",
+      query: "*.txt",
+      filePaths: ["a.txt", "del.txt"],
+      numFiles: 2,
+    });
+    expect(glob?.detail).not.toHaveProperty("content");
+
+    expect(calls.get(id("empty-glob"))).toMatchObject({
+      detail: { type: "search", toolName: "glob", query: "*.none", content: "" },
+    });
+    expect(calls.get(id("empty-glob"))?.detail).not.toHaveProperty("filePaths");
+  });
+
+  it("builds SearchReplace unified diffs with surrounding context and normalizes CRLF", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("edit"),
+        kind: "edit",
+        title: "/tmp/ws/a.txt",
+        status: "completed",
+        rawOutput: {
+          type: "SearchReplace",
+          EditsApplied: {
+            old_string: "delta",
+            new_string: "DELTA",
+            absolute_path: "/tmp/ws/a.txt",
+          },
+        },
+        content: [
+          {
+            type: "diff",
+            path: "/tmp/ws/a.txt",
+            oldText: "delta",
+            newText: "DELTA",
+            _meta: {
+              details: [
+                {
+                  old_string: "delta\r\n",
+                  old_line: 4,
+                  new_string: "DELTA\r\n",
+                  new_line: 4,
+                  context_before: "alpha\r\nbeta\r\ngamma\r\n",
+                  context_after: "epsilon\r\nzeta\r\n",
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ]);
+
+    const edit = calls.get(id("edit"));
+    expect(edit?.detail.type).toBe("edit");
+    if (edit?.detail.type !== "edit") return;
+    expect(edit.detail.unifiedDiff).toBe(
+      [
+        "--- a//tmp/ws/a.txt",
+        "+++ b//tmp/ws/a.txt",
+        "@@ -1,6 +1,6 @@",
+        " alpha",
+        " beta",
+        " gamma",
+        "-delta",
+        "+DELTA",
+        " epsilon",
+        " zeta",
+      ].join("\n"),
+    );
+    expect(edit.detail.unifiedDiff).not.toContain("\r");
+  });
+
+  it("keeps Delete calls at generic ACP Edit parity without a plain_text override", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("delete"),
+        kind: "delete",
+        title: "/tmp/ws/del.txt",
+        status: "completed",
+        rawInput: { path: "/tmp/ws/del.txt" },
+        rawOutput: {
+          type: "SearchReplace",
+          EditsApplied: {
+            tool_output_for_prompt: "Successfully deleted file: /tmp/ws/del.txt (4 bytes)",
+            absolute_path: "/tmp/ws/del.txt",
+          },
+        },
+      },
+    ]);
+
+    const row = calls.get(id("delete"));
+    expect(row?.name).not.toBe("Delete");
+    expect(row?.detail).toMatchObject({
+      type: "edit",
+      filePath: "/tmp/ws/del.txt",
+      newString: "",
+    });
+  });
+
+  it("reconciles todo_write with native ACP plan updates using matching entry IDs and keeps failed calls visible", async () => {
+    const items = await timeline([
+      {
+        sessionUpdate: "plan",
+        entries: [
+          { content: "Inspect bug", status: "completed", priority: "medium" },
+          { content: "Apply fix", status: "in_progress", priority: "medium" },
+          { content: "Run tests", status: "pending", priority: "medium" },
+        ],
+      },
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: id("todo-pending"),
+        title: "todo_write",
+        kind: "think",
+        status: "in_progress",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("todo-done"),
+        title: "todo_write",
+        kind: "think",
+        status: "completed",
+        rawOutput: {
+          type: "Todo",
+          TodosUpdated: {
+            todos: [
+              { id: "1", content: "Inspect bug", status: "completed" },
+              { id: "2", content: "Apply fix", status: "in_progress" },
+              { id: "3", content: "Run tests", status: "pending" },
+            ],
+          },
+        },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("todo-summary"),
+        title: "Updating plan",
+        kind: "think",
+        status: "completed",
+        rawOutput: {
+          type: "Todo",
+          TodosUpdated: { summary_for_prompt: "- [pending] 1: one\n" },
+        },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("todo-failed"),
+        title: "todo_write",
+        kind: "think",
+        status: "failed",
+        rawOutput: { message: "invalid todo payload" },
+      },
+    ]);
+
+    const toolCallIds = items.flatMap((item) => (item.type === "tool_call" ? [item.callId] : []));
+    expect(toolCallIds).toEqual([id("todo-failed")]);
+
+    const expectedPlan = {
+      type: "todo",
+      id: "acp-plan",
+      items: [
+        { id: "0", text: "Inspect bug", status: "completed", completed: true },
+        { id: "1", text: "Apply fix", status: "in_progress", completed: false },
+        { id: "2", text: "Run tests", status: "pending", completed: false },
+      ],
+    };
+    const todos = items.filter((item) => item.type === "todo");
+    expect(todos).toEqual([expectedPlan, expectedPlan]);
+  });
+
+  it("maps SearchTool results to a readable plain_text list", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("search-tool"),
+        title: "Search tools calendar",
+        status: "completed",
+        rawInput: { query: "calendar" },
+        rawOutput: {
+          type: "SearchTool",
+          content: JSON.stringify({
+            results: [
+              {
+                server: "workspace",
+                tools: [{ tool_name: "list_events", description: "List calendar events" }],
+              },
+            ],
+          }),
+        },
+      },
+    ]);
+
+    expect(calls.get(id("search-tool"))).toMatchObject({
+      detail: {
+        type: "plain_text",
+        label: "calendar",
+        text: "workspace/list_events — List calendar events",
+        icon: "search",
+      },
+    });
+  });
+
+  it("maps TaskOutput for both Result and MultiResult payloads", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("task-single"),
+        title: "get_command_or_subagent_output",
+        status: "completed",
+        rawInput: { task_ids: ["t1"] },
+        rawOutput: {
+          type: "TaskOutput",
+          Result: {
+            command: "npm test",
+            status: "completed",
+            exit_code: 0,
+            output_for_prompt: "passed\n",
+          },
+        },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("task-multi"),
+        title: "get_command_or_subagent_output",
+        status: "completed",
+        rawInput: { task_ids: ["t1", "t2"] },
+        rawOutput: {
+          type: "TaskOutput",
+          MultiResult: {
+            results: [
+              {
+                task_id: "t1",
+                command: "echo one",
+                status: "completed",
+                exit_code: 0,
+                output_for_prompt: "one\n",
+              },
+              {
+                task_id: "t2",
+                command: "echo two",
+                status: "failed",
+                exit_code: 1,
+                signal: "SIGTERM",
+                output: "two\n",
+              },
+            ],
+          },
+        },
+      },
+    ]);
+
+    expect(calls.get(id("task-single"))).toMatchObject({
+      detail: {
+        type: "plain_text",
+        label: "Wait · npm test",
+        text: "Status: completed (exit code 0)\npassed",
+        icon: "square_terminal",
+      },
+    });
+    expect(calls.get(id("task-multi"))).toMatchObject({
+      detail: {
+        type: "plain_text",
+        label: "Wait · 2 tasks",
+        text: "echo one\nStatus: completed (exit code 0)\none\n\necho two\nStatus: failed (exit code 1) (signal SIGTERM)\ntwo",
+        icon: "square_terminal",
+      },
+    });
+  });
+
+  it("extracts background spawn_subagent IDs from text output and keeps log empty", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("sub-text"),
+        title: "spawn_subagent",
+        status: "completed",
+        rawInput: { subagent_type: "explorer", description: "Check files" },
+        rawOutput: {
+          type: "Text",
+          text: "Started in background\nsubagent_id: sub-bg-42\n",
+          output: "transcript text that should stay in child session",
+        },
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("sub-content"),
+        title: "spawn_subagent",
+        status: "completed",
+        rawInput: { subagent_type: "explorer", description: "Check tests" },
+        content: [{ type: "content", content: { type: "text", text: "subagent_id: sub-bg-99" } }],
+        rawOutput: { type: "Text" },
+      },
+    ]);
+
+    expect(calls.get(id("sub-text"))).toMatchObject({
+      detail: {
+        type: "sub_agent",
+        subAgentType: "explorer",
+        description: "Check files",
+        childSessionId: "sub-bg-42",
+        log: "",
+      },
+    });
+    expect(calls.get(id("sub-content"))).toMatchObject({
+      detail: {
+        type: "sub_agent",
+        subAgentType: "explorer",
+        description: "Check tests",
+        childSessionId: "sub-bg-99",
+        log: "",
+      },
+    });
+  });
+
+  it("recovers toolName when the opening update has no usable name", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: id("recover"),
+        title: "Running tool...",
+        status: "pending",
+      },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id("recover"),
+        title: "read_file",
+        kind: "read",
+        status: "completed",
+        rawInput: { variant: "ReadFile", target_file: "/repo/a.txt" },
+        rawOutput: { type: "ReadFile", FileContent: { raw_output: "hello\n" } },
+      },
+    ]);
+
+    expect(calls.get(id("recover"))).toMatchObject({
+      name: "read_file",
+      detail: { type: "read", filePath: "/repo/a.txt", content: "hello\n" },
+    });
+  });
+
+  it("does not hijack MCP tools taking a code argument as shell calls", async () => {
+    const calls = await rows([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: id("mcp-code"),
+        title: "mcp__sandbox__run_snippet",
+        status: "completed",
+        rawInput: { code: "console.log(1)" },
+        rawOutput: { result: "1" },
+      },
+    ]);
+
+    const row = calls.get(id("mcp-code"));
+    expect(row?.detail.type).not.toBe("shell");
+  });
 });
 
 /** Opens a session whose prompt makes Grok send `grok.asks`, and waits for the first question. */
@@ -775,6 +1390,86 @@ function toolRows(events: ProviderEvent[]) {
 function latestRows(events: ProviderEvent[]) {
   return [...new Map(toolRows(events).map((item) => [item.callId, item])).values()];
 }
+
+describe("Grok Build bare diff updates", () => {
+  const diff = [{ type: "diff", path: "/repo/a.ts", oldText: "a", newText: "b" }];
+  const bareDiff = (toolCallId: string) => ({
+    sessionUpdate: "tool_call_update",
+    toolCallId,
+    content: diff,
+  });
+  const chunk = (value: string) => ({
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: value },
+  });
+
+  async function rowsFor(toolUpdates: unknown[]) {
+    const session = await connect({ toolUpdates });
+    await session.open();
+    await session.prompt();
+    return session.events;
+  }
+
+  it("shows no row for them and leaves the reply in one piece", async () => {
+    const events = await rowsFor([
+      chunk("Edit"),
+      bareDiff("agent-host-approval-1:host:2:58"),
+      bareDiff("wf:subagent:1:2"),
+      bareDiff("call-child"),
+      chunk("ing."),
+    ]);
+
+    expect(toolRows(events)).toEqual([]);
+    const replies = events.flatMap((event) =>
+      event.type === "timeline.item" && event.item.type === "assistant_message" ? [event.item] : [],
+    );
+    expect(new Set(replies.map((reply) => reply.id)).size).toBe(1);
+    expect(replies.at(-1)?.text).toBe("Editing.");
+  });
+
+  it.each([
+    {
+      names: "a tool call with a title",
+      update: { sessionUpdate: "tool_call", toolCallId: "wf:a:1:1", title: "search_replace" },
+    },
+    { names: "a kind", update: { ...bareDiff("wf:a:1:2"), kind: "edit" } },
+    { names: "a name", update: { ...bareDiff("call-named"), name: "search_replace" } },
+    { names: "an input", update: { ...bareDiff("wf:a:1:3"), rawInput: { path: "a.ts" } } },
+    { names: "an output", update: { ...bareDiff("call-output"), rawOutput: { type: "Text" } } },
+    {
+      names: "text content",
+      update: {
+        ...bareDiff("call-text"),
+        content: [{ type: "content", content: { type: "text", text: "done" } }],
+      },
+    },
+  ])("keeps a first update that carries $names", async ({ update }) => {
+    const events = await rowsFor([update]);
+
+    expect(latestRows(events).map((row) => row.callId)).toEqual([update.toolCallId]);
+  });
+
+  it("never shows Grok's approval bookkeeping, which still backs its permission", async () => {
+    const id = "agent-host-approval-1:host:2:58";
+    const session = await asked({
+      toolUpdates: [bareDiff(id)],
+      asks: [
+        {
+          method: "session/request_permission",
+          params: {
+            sessionId: "grok-session",
+            toolCall: { toolCallId: id, kind: "edit" },
+            options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
+          },
+        },
+      ],
+    });
+
+    expect(session.request.detail).toMatchObject({ type: "edit", filePath: "/repo/a.ts" });
+    await session.answer({ behavior: "allow", selectedActionId: "allow-once" });
+    expect(toolRows(session.events)).toEqual([]);
+  });
+});
 
 describe("Grok Build questions", () => {
   const ask = (questions: unknown[], method = "_x.ai/ask_user_question"): FakeGrok => ({
@@ -893,6 +1588,166 @@ describe("Grok Build questions", () => {
     const session = await asked(ask([single]));
 
     await expect(session.answer(response)).resolves.toEqual({ outcome: "cancelled" });
+  });
+});
+
+describe("Grok Build MCP form elicitation", () => {
+  const formSchema = {
+    type: "object",
+    required: ["token", "confirm"],
+    properties: {
+      token: { type: "string", title: "API Token", description: "Paste your Linear token" },
+      confirm: { type: "boolean", title: "Confirm", description: "Save token?" },
+    },
+  };
+  const elicit = (
+    overrides: Record<string, unknown> = {},
+    method = "_x.ai/mcp/elicit",
+  ): FakeGrok => ({
+    asks: [
+      {
+        method,
+        params: {
+          sessionId: "grok-session",
+          toolCallId: "call-elicit",
+          serverName: "linear",
+          message: "Provide Linear credentials",
+          mode: "form",
+          requestedSchema: formSchema,
+          extraField: "ignored",
+          ...overrides,
+        },
+      },
+    ],
+  });
+
+  it.each(["_x.ai/mcp/elicit", "x.ai/mcp/elicit"])(
+    "bridges %s form accept and preserves serverName in the title",
+    async (method) => {
+      const session = await asked(elicit({}, method));
+
+      expect(session.request).toMatchObject({
+        name: "Question",
+        kind: "question",
+        title: "linear",
+        description: "Provide Linear credentials",
+      });
+      await expect(
+        session.answer({
+          behavior: "allow",
+          updatedInput: { answers: { "API Token": "secret-123", Confirm: "Yes" } },
+        }),
+      ).resolves.toEqual({
+        outcome: "accept",
+        content: { token: "secret-123", confirm: true },
+      });
+    },
+  );
+
+  it("returns outcome decline when the user denies the form", async () => {
+    const session = await asked(elicit());
+
+    await expect(session.answer({ behavior: "deny" })).resolves.toEqual({
+      outcome: "decline",
+    });
+  });
+
+  it("returns outcome cancel when the user stops the turn", async () => {
+    const session = await asked(elicit());
+
+    await session.connection.send({
+      type: "session.interrupt",
+      requestId: "stop-1",
+      sessionId: "session",
+    });
+    await session.until("session.turn", (event) => event.state !== "started");
+
+    await expect(session.reply()).resolves.toEqual({ outcome: "cancel" });
+  });
+
+  it.each([
+    [
+      "url mode",
+      elicit({
+        mode: "url",
+        url: "https://example.com/auth",
+        elicitationId: "elicit-1",
+        requestedSchema: undefined,
+      }),
+    ],
+    ["missing requestedSchema", elicit({ requestedSchema: undefined })],
+    ["non-object requestedSchema", elicit({ requestedSchema: "invalid" })],
+    ["missing serverName", elicit({ serverName: undefined })],
+    ["missing message", elicit({ message: undefined })],
+    [
+      "unsupported number field",
+      elicit({
+        requestedSchema: { type: "object", properties: { count: { type: "number" } } },
+      }),
+    ],
+  ])("declines %s without prompting the user", async (_label, grok) => {
+    const session = await connect(grok);
+    await session.open();
+    await session.prompt();
+
+    const log = await readLog(session.directory);
+    expect(log.find((entry) => entry.id === "ask-0")?.result).toEqual({ outcome: "decline" });
+    expect(session.events.some((event) => event.type === "session.permission")).toBe(false);
+  });
+
+  it("prompts when sessionId is omitted on an active turn", async () => {
+    const session = await asked(elicit({ sessionId: undefined }));
+
+    await expect(session.answer({ behavior: "deny" })).resolves.toEqual({
+      outcome: "decline",
+    });
+  });
+});
+
+describe("Grok Build requests that name another session", () => {
+  it.each([
+    [
+      "_x.ai/mcp/elicit",
+      {
+        serverName: "linear",
+        message: "Provide Linear credentials",
+        mode: "form",
+        requestedSchema: { type: "object", properties: { token: { type: "string" } } },
+      },
+      { outcome: "decline" },
+    ],
+    [
+      "_x.ai/ask_user_question",
+      {
+        toolCallId: "call-ask",
+        questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+      },
+      { outcome: "cancelled" },
+    ],
+    [
+      "_x.ai/exit_plan_mode",
+      { toolCallId: "call-plan", planContent: "# Plan" },
+      { outcome: "abandoned" },
+    ],
+  ])("refuses %s without showing it", async (method, params, refusal) => {
+    const session = await connect({
+      asks: [
+        { method, params: { ...params, sessionId: "child-session" } },
+        { method, params: { ...params, sessionId: 42 } },
+      ],
+    });
+    await session.open();
+    await session.prompt();
+
+    const log = await readLog(session.directory);
+    expect(log.find((entry) => entry.id === "ask-0")?.result).toEqual(refusal);
+    expect(log.find((entry) => entry.id === "ask-1")?.result).toEqual(refusal);
+    expect(session.events.some((event) => event.type === "session.permission")).toBe(false);
+    expect(
+      session.events.some(
+        (event) => event.type === "timeline.item" && event.item.type === "tool_call",
+      ),
+    ).toBe(false);
   });
 });
 
@@ -1292,6 +2147,38 @@ describe("Grok Build subagents", () => {
     expect(rows(session.events, child).filter((item) => item.type === "tool_call")).toEqual(own);
   });
 
+  it("keeps a subagent's workflow edit while hiding bare diff updates on either session", async () => {
+    const bareDiff = (sessionId: string, toolCallId: string) =>
+      update(sessionId, {
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        content: [{ type: "diff", path: "a.ts", oldText: "a", newText: "b" }],
+      });
+    const edit = update(child, {
+      sessionUpdate: "tool_call",
+      toolCallId: "wf:edit:1:1",
+      title: "search_replace",
+      kind: "edit",
+      rawInput: { variant: "SearchReplace", file_path: "a.ts" },
+    });
+    const session = await run({
+      notifications: [
+        spawned(),
+        bareDiff(parent, "wf:edit:1:1"),
+        bareDiff(child, "call-bare"),
+        edit,
+        finished(),
+      ],
+    });
+
+    const toolCallIds = (sessionId: string) =>
+      rows(session.events, sessionId).flatMap((item) =>
+        item.type === "tool_call" ? [item.callId] : [],
+      );
+    expect(toolCallIds(child)).toEqual(["wf:edit:1:1"]);
+    expect(toolCallIds("session")).toEqual([]);
+  });
+
   it.each([
     {
       chunks: [
@@ -1646,7 +2533,10 @@ describe("Grok Build turn usage, context window, HookDenied, and retry notices",
         },
         "saved-b": {
           configOptions: modelOption("grok-5-beta", "Grok 5 Beta"),
-          models: { currentModelId: "grok-5-beta", availableModels: [grok5] },
+          models: {
+            currentModelId: "grok-5-beta",
+            availableModels: [extendedGrok5],
+          },
           promptResult: {
             stopReason: "end_turn",
             _meta: { totalTokens: 34000 },
@@ -1678,7 +2568,10 @@ describe("Grok Build turn usage, context window, HookDenied, and retry notices",
           configOptions: modelOption("grok-4.7", "Grok 4.7", [
             { value: "grok-5-beta", name: "Grok 5 Beta" },
           ]),
-          models: { currentModelId: "grok-4.7", availableModels: [grok47, grok5] },
+          models: {
+            currentModelId: "grok-4.7",
+            availableModels: [grok47, extendedGrok5],
+          },
           promptResult: {
             stopReason: "end_turn",
             _meta: { modelId: "grok-5-beta", totalTokens: 20000 },
@@ -1710,7 +2603,10 @@ describe("Grok Build turn usage, context window, HookDenied, and retry notices",
         },
         "shared-b": {
           configOptions: modelOption("grok-5-beta", "Grok 5 Beta"),
-          models: { currentModelId: "grok-5-beta", availableModels: [grok5] },
+          models: {
+            currentModelId: "grok-5-beta",
+            availableModels: [extendedGrok5],
+          },
           promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
         },
       },
@@ -1918,19 +2814,7 @@ describe("Grok Build turn usage, context window, HookDenied, and retry notices",
     });
     await session.open();
     await session.prompt();
-    await session.connection.send({
-      type: "session.prompt",
-      sessionId: "session",
-      prompt: {
-        clientMessageId: "message-2",
-        delivery: "auto",
-        input: { type: "message", content: [{ type: "text", text: "second" }] },
-      },
-    });
-    await session.until(
-      "session.turn",
-      (event) => event.turnId === "acp:message-2" && event.state !== "started",
-    );
+    await session.prompt();
 
     const usages = session.events.filter((event) => event.type === "session.usage");
     expect(usages[0]?.usage.cachedInputTokens).toBe(2560);
@@ -2027,6 +2911,585 @@ describe("Grok Build turn usage, context window, HookDenied, and retry notices",
     expect(emitted.at(-1)).toStrictEqual({
       type: "usage",
       usage: { inputTokens: 500, outputTokens: 20, cachedInputTokens: undefined },
+    });
+  });
+
+  const sessionNote = (sessionId: string, body: object) => ({
+    method: "_x.ai/session_notification",
+    params: { sessionId, update: body },
+  });
+
+  const onGrok5 = (notifications: FakeGrokSession["notifications"] = []): FakeGrokSession => ({
+    configOptions: modelOption("grok-5-beta", "Grok 5 Beta"),
+    models: { currentModelId: "grok-5-beta", availableModels: [grok5] },
+    notifications,
+    promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
+  });
+
+  const latestContextWindow = (events: ProviderEvent[], sessionId = "session") =>
+    events
+      .filter((event) => event.type === "session.usage")
+      .findLast((event) => event.sessionId === sessionId)?.usage.contextWindowMaxTokens;
+
+  it.each([
+    {
+      sessionUpdate: "model_changed",
+      model_id: "grok-5-beta",
+      context_window_selection: 576000,
+    },
+    { sessionUpdate: "auto_compact_started", tokens_used: 500000, context_window: 576000 },
+  ])("reports the context window named by $sessionUpdate", async (body) => {
+    const session = await connect({
+      sessions: { saved: onGrok5([sessionNote("saved", body)]) },
+    });
+    await session.open({ persistence: persistence("saved") });
+
+    await session.prompt();
+
+    expect(latestContextWindow(session.events)).toBe(576000);
+  });
+
+  it("keeps the window reported during a model switch and drops it at the next one", async () => {
+    const session = await connect({
+      sessions: {
+        saved: {
+          configOptions: [],
+          models: { currentModelId: "grok-4.7", availableModels: [grok47, grok5] },
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
+        },
+      },
+      modelSwitches: {
+        "grok-5-beta": [
+          sessionNote("saved", {
+            sessionUpdate: "model_changed",
+            model_id: "grok-5-beta",
+            context_window_selection: 576000,
+          }),
+        ],
+      },
+    });
+    await session.open({ persistence: persistence("saved") });
+    const switchTo = async (model: string) => {
+      const requestId = `switch-${model}`;
+      await session.connection.send({
+        type: "session.configure",
+        requestId,
+        sessionId: "session",
+        changes: { model },
+      });
+      await session.until("request.completed", (event) => event.requestId === requestId);
+    };
+
+    await switchTo("grok-5-beta");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(576000);
+
+    await switchTo("grok-4.7");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(256000);
+
+    await switchTo("grok-5-beta");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(256000);
+  });
+
+  it("keeps a reported context window to the session that received it", async () => {
+    const compacting = sessionNote("saved-a", {
+      sessionUpdate: "auto_compact_started",
+      context_window: 576000,
+    });
+    const session = await connect({
+      sessions: { "saved-a": onGrok5([compacting]), "saved-b": onGrok5() },
+    });
+    await session.open({ sessionId: "session-a", persistence: persistence("saved-a") });
+    await session.open({ sessionId: "session-b", persistence: persistence("saved-b") });
+
+    await session.prompt("session-a");
+    await session.prompt("session-b");
+
+    expect(latestContextWindow(session.events, "session-a")).toBe(576000);
+    expect(latestContextWindow(session.events, "session-b")).toBe(256000);
+  });
+
+  const latestConfig = (events: ProviderEvent[], sessionId = "session") =>
+    events
+      .filter((event) => event.type === "session.config")
+      .findLast((event) => event.sessionId === sessionId)?.config;
+
+  const setModelRequests = async (directory: string) =>
+    (await readLog(directory))
+      .filter((entry) => entry.method === "session/set_model")
+      .map((entry) => entry.params);
+
+  it("selects the 576k variant via session/set_model _meta.contextWindow and switches back cleanly", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-5-beta", availableModels: [grok47, grok5] },
+      sessions: {
+        saved: {
+          configOptions: modelOption("grok-5-beta", "Grok 5 Beta"),
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
+        },
+      },
+      echoSetModelNotifications: true,
+    });
+    await session.discover();
+    await session.open({ persistence: persistence("saved") });
+
+    const switchTo = async (model: string, requestId: string) => {
+      await session.connection.send({
+        type: "session.configure",
+        requestId,
+        sessionId: "session",
+        changes: { model },
+      });
+      await session.until("request.completed", (event) => event.requestId === requestId);
+    };
+
+    await switchTo("grok-5-beta[576k]", "to-576k");
+    expect(await setModelRequests(session.directory)).toContainEqual({
+      sessionId: "saved",
+      modelId: "grok-5-beta",
+      _meta: { contextWindow: 576000 },
+    });
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[576k]");
+    expect(latestConfig(session.events)?.models.map((m) => m.id)).toEqual([
+      "grok-5-beta",
+      "grok-5-beta[576k]",
+    ]);
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(576000);
+    // Keep 576k selected even after Grok emits config_option_update with the base model ID.
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[576k]");
+
+    await switchTo("grok-5-beta", "to-256k");
+    expect(await setModelRequests(session.directory)).toEqual([
+      { sessionId: "saved", modelId: "grok-5-beta", _meta: { contextWindow: 576000 } },
+      { sessionId: "saved", modelId: "grok-5-beta", _meta: { contextWindow: 256000 } },
+    ]);
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(256000);
+  });
+
+  it("supports selecting the 576k variant during initial session.open", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-4.7", availableModels: [grok47, grok5] },
+      modelsUpdate: { currentModelId: "grok-4.7", availableModels: [grok47, grok5] },
+      sessions: {
+        saved: {
+          configOptions: modelOption("grok-4.7", "Grok 4.7", [
+            { value: "grok-5-beta", name: "Grok 5 Beta" },
+          ]),
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 42000 } },
+        },
+      },
+    });
+    await session.open({ model: "grok-5-beta[576k]", persistence: persistence("saved") });
+
+    expect(await setModelRequests(session.directory)).toEqual([
+      { sessionId: "saved", modelId: "grok-5-beta", _meta: { contextWindow: 576000 } },
+    ]);
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[576k]");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(576000);
+  });
+
+  it("isolates 576k selection per session and rolls back on session/set_model failure", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-5-beta", availableModels: [grok5] },
+      sessions: {
+        "saved-a": onGrok5(),
+        "saved-b": onGrok5(),
+      },
+    });
+    await session.open({ sessionId: "session-a", persistence: persistence("saved-a") });
+    await session.open({ sessionId: "session-b", persistence: persistence("saved-b") });
+
+    await session.connection.send({
+      type: "session.configure",
+      requestId: "a-576k",
+      sessionId: "session-a",
+      changes: { model: "grok-5-beta[576k]" },
+    });
+    await session.until("request.completed", (event) => event.requestId === "a-576k");
+
+    await session.prompt("session-a");
+    await session.prompt("session-b");
+
+    expect(latestConfig(session.events, "session-a")?.model).toBe("grok-5-beta[576k]");
+    expect(latestConfig(session.events, "session-b")?.model).toBe("grok-5-beta");
+    expect(latestContextWindow(session.events, "session-a")).toBe(576000);
+    expect(latestContextWindow(session.events, "session-b")).toBe(256000);
+
+    const failing = await connect({
+      models: { currentModelId: "grok-5-beta", availableModels: [grok5] },
+      setModelError: { code: -32602, message: "unsupported context window" },
+      sessions: { saved: onGrok5() },
+    });
+    await failing.open({ persistence: persistence("saved") });
+    await failing.connection.send({
+      type: "session.configure",
+      requestId: "fail-576k",
+      sessionId: "session",
+      changes: { model: "grok-5-beta[576k]" },
+    });
+    const failed = await failing.until(
+      "request.failed",
+      (event) => event.requestId === "fail-576k",
+    );
+    expect(failed.error.message).toContain("unsupported context window");
+    expect(latestConfig(failing.events)?.model).toBe("grok-5-beta");
+    await failing.promptAfterFailure();
+    expect(latestContextWindow(failing.events)).toBe(256000);
+  });
+
+  it("exposes both windows when Grok already runs at 576k and supports reopening or switching back", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-5-beta", availableModels: [extendedGrok5] },
+      sessions: {
+        saved: {
+          configOptions: modelOption("grok-5-beta", "Grok 5 Beta"),
+          models: { currentModelId: "grok-5-beta", availableModels: [extendedGrok5] },
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
+        },
+      },
+      echoSetModelNotifications: true,
+    });
+    await session.open({ model: "grok-5-beta[576k]", persistence: persistence("saved") });
+    expect(latestConfig(session.events)?.models.map((m) => m.id)).toEqual([
+      "grok-5-beta",
+      "grok-5-beta[576k]",
+    ]);
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[576k]");
+
+    await session.connection.send({
+      type: "session.configure",
+      requestId: "back-to-256k",
+      sessionId: "session",
+      changes: { model: "grok-5-beta" },
+    });
+    await session.until("request.completed", (event) => event.requestId === "back-to-256k");
+    expect(await setModelRequests(session.directory)).toEqual([
+      { sessionId: "saved", modelId: "grok-5-beta", _meta: { contextWindow: 576000 } },
+      { sessionId: "saved", modelId: "grok-5-beta", _meta: { contextWindow: 256000 } },
+    ]);
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(256000);
+  });
+
+  it("does not leak a cached totalContextTokens window onto a session without inline metadata", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-5-beta", availableModels: [extendedGrok5] },
+      sessions: {
+        saved: {
+          configOptions: modelOption("grok-5-beta", "Grok 5 Beta"),
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
+        },
+      },
+    });
+    await session.discover();
+    await session.open({ persistence: persistence("saved") });
+
+    expect(latestConfig(session.events)?.models.map((m) => m.id)).toEqual([
+      "grok-5-beta",
+      "grok-5-beta[576k]",
+    ]);
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(256000);
+  });
+
+  it("selects a discovered 576k model even when the session config only lists grok-4.7", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-4.7", availableModels: [grok47, grok5] },
+      modelsUpdate: { currentModelId: "grok-4.7", availableModels: [grok47] },
+      sessions: {
+        saved: {
+          configOptions: modelOption("grok-4.7", "Grok 4.7"),
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
+        },
+      },
+      echoSetModelNotifications: true,
+    });
+    await session.open({ model: "grok-5-beta[576k]", persistence: persistence("saved") });
+    expect(await setModelRequests(session.directory)).toEqual([
+      { sessionId: "saved", modelId: "grok-5-beta", _meta: { contextWindow: 576000 } },
+    ]);
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[576k]");
+  });
+
+  it("keeps consecutive handled selections without config_option_update echo", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-4.7", availableModels: [grok47, grok5] },
+      sessions: {
+        saved: {
+          configOptions: [],
+          models: { currentModelId: "grok-4.7", availableModels: [grok47, grok5] },
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 30000 } },
+        },
+      },
+    });
+    await session.open({ persistence: persistence("saved") });
+
+    await session.connection.send({
+      type: "session.configure",
+      requestId: "first-576k",
+      sessionId: "session",
+      changes: { model: "grok-5-beta[576k]" },
+    });
+    await session.until("request.completed", (event) => event.requestId === "first-576k");
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[576k]");
+
+    await session.connection.send({
+      type: "session.configure",
+      requestId: "second-256k",
+      sessionId: "session",
+      changes: { model: "grok-5-beta" },
+    });
+    await session.until("request.completed", (event) => event.requestId === "second-256k");
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(256000);
+  });
+
+  it("does not let auto_compact_started during set_model clobber the selected 576k window", async () => {
+    const session = await connect({
+      models: { currentModelId: "grok-5-beta", availableModels: [grok5] },
+      sessions: {
+        saved: onGrok5(),
+      },
+      modelSwitches: {
+        "grok-5-beta": [
+          sessionNote("saved", {
+            sessionUpdate: "auto_compact_started",
+            tokens_used: 200000,
+            context_window: 256000,
+          }),
+        ],
+      },
+    });
+    await session.open({ persistence: persistence("saved") });
+
+    await session.connection.send({
+      type: "session.configure",
+      requestId: "compact-race-576k",
+      sessionId: "session",
+      changes: { model: "grok-5-beta[576k]" },
+    });
+    await session.until("request.completed", (event) => event.requestId === "compact-race-576k");
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[576k]");
+    await session.prompt();
+    expect(latestContextWindow(session.events)).toBe(576000);
+  });
+
+  it("resolves context window max for both base and synthetic variant model IDs", () => {
+    const baseModels = [{ id: "grok-5-beta", label: "Grok 5 Beta", metadata: grok5._meta }];
+    expect(resolveGrokContextWindow("grok-5-beta", baseModels)).toBe(256000);
+    expect(resolveGrokContextWindow("grok-5-beta[576k]", baseModels)).toBe(576000);
+
+    // Distinct fallback values prove session config takes precedence over fallback, and fallback resolves unlisted IDs.
+    const fallback = new Map([
+      ["grok-5-beta[576k]", 111000],
+      ["grok-fallback", 320000],
+    ]);
+    const usage = createGrokTurnUsage((modelId) => fallback.get(modelId ?? ""));
+    usage.recordSessionConfig("s", "grok-5-beta", [
+      { id: "grok-5-beta", label: "Grok 5 Beta", contextWindowMaxTokens: 256000 },
+      { id: "grok-5-beta[576k]", label: "Grok 5 Beta 576k", contextWindowMaxTokens: 576000 },
+    ]);
+
+    const maxFor = (modelId: string) => {
+      let maxTokens: number | undefined;
+      usage.turnEnd({
+        sessionId: "s",
+        stopReason: "end_turn",
+        resultMeta: { modelId, totalTokens: 10000 },
+        emit: (update) => {
+          if (update.type === "usage") maxTokens = update.usage.contextWindowMaxTokens;
+        },
+      });
+      return maxTokens;
+    };
+
+    expect(maxFor("grok-5-beta")).toBe(256000);
+    expect(maxFor("grok-5-beta[576k]")).toBe(576000);
+    expect(maxFor("grok-fallback")).toBe(320000);
+  });
+
+  it("reads updated _x.ai/models/update windows during configure without waiting for a config snapshot", async () => {
+    const updatedGrok5 = {
+      ...grok5,
+      _meta: { ...grok5._meta, contextWindows: [256000, 576000, 1_000_000] },
+    };
+    const session = await connect({
+      sessions: {
+        saved: {
+          configOptions: modelOption("grok-5-beta", "Grok 5 Beta"),
+          notifications: [
+            {
+              method: "_x.ai/models/update",
+              params: { currentModelId: "grok-5-beta", availableModels: [updatedGrok5] },
+            },
+          ],
+          promptResult: { stopReason: "end_turn", _meta: { totalTokens: 10000 } },
+        },
+      },
+      echoSetModelNotifications: true,
+    });
+    await session.open({ persistence: persistence("saved") });
+    await session.prompt();
+
+    await session.connection.send({
+      type: "session.configure",
+      requestId: "to-1m",
+      sessionId: "session",
+      changes: { model: "grok-5-beta[1m]" },
+    });
+    await session.until("request.completed", (event) => event.requestId === "to-1m");
+
+    expect(await setModelRequests(session.directory)).toEqual([
+      { sessionId: "saved", modelId: "grok-5-beta", _meta: { contextWindow: 1_000_000 } },
+    ]);
+    expect(latestConfig(session.events)?.model).toBe("grok-5-beta[1m]");
+  });
+
+  describe("compaction", () => {
+    const started = {
+      sessionUpdate: "auto_compact_started",
+      tokens_used: 500000,
+      context_window: 576000,
+    };
+    const completed = {
+      sessionUpdate: "auto_compact_completed",
+      tokens_before: 499000,
+      tokens_after: 20000,
+    };
+    const recorded = { sessionUpdate: "compaction_recorded" };
+
+    const isCanceled = (event: { state: string }) => event.state === "canceled";
+    const compactions = (events: ProviderEvent[]) =>
+      events.flatMap((event) =>
+        event.type === "timeline.item" && event.item.type === "compaction" ? [event.item] : [],
+      );
+
+    /** The mapping on its own, so nothing but a notification can settle a row. */
+    function mapper() {
+      const usage = createGrokTurnUsage(() => undefined);
+      const notify = (body: object, sessionId = "a") => {
+        const mapped = usage.notification(sessionNote(sessionId, body), { sessionId });
+        return mapped?.type === "timeline" && mapped.item.type === "compaction"
+          ? mapped.item
+          : null;
+      };
+      const endTurn = (sessionId = "a") =>
+        usage.turnEnd({ sessionId, stopReason: "end_turn", emit: () => undefined });
+      return { notify, endTurn };
+    }
+
+    it("shows one row that loads and completes, and still records the context window", async () => {
+      const session = await connect({
+        sessions: {
+          saved: onGrok5([sessionNote("saved", started), sessionNote("saved", completed)]),
+        },
+      });
+      await session.open({ persistence: persistence("saved") });
+
+      await session.prompt();
+
+      const [loading, done, ...rest] = compactions(session.events);
+      expect(loading).toStrictEqual({
+        id: loading?.id,
+        type: "compaction",
+        status: "loading",
+        preTokens: 500000,
+      });
+      expect(done).toStrictEqual({
+        id: loading?.id,
+        type: "compaction",
+        status: "completed",
+        preTokens: 499000,
+      });
+      expect(rest).toEqual([]);
+      expect(latestContextWindow(session.events)).toBe(576000);
+    });
+
+    it("settles the row when the user stops the turn mid-compaction", async () => {
+      const session = await connect({
+        notifications: [sessionNote("grok-session", started)],
+        asks: [{ method: runCommand.method, params: runCommand.params }],
+      });
+      await session.open();
+      await session.startPrompt();
+      await session.until("session.permission");
+
+      await session.connection.send({
+        type: "session.interrupt",
+        requestId: "stop",
+        sessionId: "session",
+      });
+      await session.until("session.turn", isCanceled);
+
+      const [loading, done] = compactions(session.events);
+      expect(loading?.status).toBe("loading");
+      expect(done).toStrictEqual({ id: loading?.id, type: "compaction", status: "completed" });
+    });
+
+    it("shows each compaction recorded in loaded history", async () => {
+      const session = await connect({
+        sessions: {
+          saved: { replay: [sessionNote("saved", recorded), sessionNote("saved", recorded)] },
+        },
+      });
+
+      await session.open({ persistence: persistence("saved"), history: "replay" });
+
+      const [first, second, ...rest] = compactions(session.events);
+      expect(first).toStrictEqual({ id: first?.id, type: "compaction", status: "completed" });
+      expect(second).toStrictEqual({ id: second?.id, type: "compaction", status: "completed" });
+      expect(second?.id).not.toBe(first?.id);
+      expect(rest).toEqual([]);
+    });
+
+    it.each(["auto_compact_failed", "auto_compact_cancelled"])(
+      "settles the loading row once on %s",
+      (sessionUpdate) => {
+        const { notify } = mapper();
+        const loading = notify(started);
+
+        expect(notify({ sessionUpdate })).toStrictEqual({
+          id: loading?.id,
+          type: "compaction",
+          status: "completed",
+        });
+        expect(notify({ sessionUpdate })).toBeNull();
+      },
+    );
+
+    it("never hands a finished turn's compaction to a later one", () => {
+      const { notify, endTurn } = mapper();
+      const ended = notify(started);
+      endTurn();
+
+      expect(notify({ sessionUpdate: "auto_compact_failed" })).toBeNull();
+      expect(notify(completed)?.id).not.toBe(ended?.id);
+
+      // An explicit Stop skips `turnEnd`; the next compaction still gets its own row.
+      const stopped = notify(started);
+      const next = notify(started);
+      expect(next?.id).not.toBe(stopped?.id);
+      expect(notify(completed)?.id).toBe(next?.id);
+    });
+
+    it("keeps each session's compaction to itself", () => {
+      const { notify, endTurn } = mapper();
+      const loading = notify(started, "a");
+
+      expect(notify({ sessionUpdate: "auto_compact_failed" }, "b")).toBeNull();
+      endTurn("b");
+      notify(recorded, "b");
+
+      expect(notify(completed, "a")?.id).toBe(loading?.id);
     });
   });
 

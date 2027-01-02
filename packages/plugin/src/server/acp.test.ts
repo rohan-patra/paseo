@@ -5,9 +5,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  AgentSideConnection,
+  agent as acpAgent,
+  methods as acpMethods,
   PROTOCOL_VERSION,
-  type Agent,
   type SessionInfo,
   type SessionUpdate,
 } from "@agentclientprotocol/sdk";
@@ -23,6 +23,8 @@ import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { AgentTimelineItemPayloadSchema } from "@getpaseo/protocol/messages";
 import {
   runAcpProvider,
+  type AcpFormElicitationRequest,
+  type AcpFormElicitationResult,
   type AcpOptions,
   type AcpRequestContext,
   type AcpSessionObserverContext,
@@ -134,6 +136,7 @@ interface ConnectorInstance {
   writesClosed: boolean;
   closeFromAgent(): void;
   request(method: string, params: unknown): Promise<unknown>;
+  readonly lastRequestId: number | null;
   respond(request: AcpRequestMessage, result: unknown): void;
   reject(
     request: AcpRequestMessage,
@@ -233,6 +236,9 @@ function connectorHarness(options?: ConnectorHarnessOptions) {
         });
         void response.catch(() => undefined);
         return response;
+      },
+      get lastRequestId() {
+        return requestSequence > 0 ? requestSequence : null;
       },
       respond: (request, result) => controller.enqueue({ jsonrpc: "2.0", id: request.id, result }),
       reject: (request, message, { code = -32603, data } = {}) =>
@@ -387,6 +393,11 @@ describe("runAcpProvider", () => {
             return true;
           }
           if (request.method !== "session/load") return false;
+          // Malformed child frame before the load response must not desync live parent sequencing.
+          runtime.notify("session/update", {
+            sessionId: "child-session",
+            update: { sessionUpdate: "agent_message_chunk" },
+          });
           runtime.notify("session/update", { sessionId, update: textChunk("Historical") });
           runtime.respond(request, { configOptions: [] });
           runtime.notify("session/update", { sessionId, update: textChunk("Live ") });
@@ -921,7 +932,10 @@ describe("runAcpProvider", () => {
       expect(await configure("leave", "default")).toMatchObject({ type: "request.completed" });
 
       await prompt("interactive");
-      await waitForEvent(events, (event) => event.type === "session.permission");
+      const interactivePermission = await waitForEvent(
+        events,
+        (event) => event.type === "session.permission",
+      );
       expect(await configure("pending", "full-access")).toMatchObject({ type: "request.failed" });
       expect(outcomes).toHaveLength(1);
       await connection.send({
@@ -940,7 +954,7 @@ describe("runAcpProvider", () => {
       await connection.send({
         type: "session.permission",
         sessionId: "session-1",
-        permissionId: "permission:tool",
+        permissionId: interactivePermission.request.id,
         response: { behavior: "allow" },
       });
       expect(await configure("enter", "full-access")).toMatchObject({ type: "request.completed" });
@@ -1141,16 +1155,22 @@ lines.on("line", (line) => {
     const connector = () => {
       const clientToAgent = new TransformStream();
       const agentToClient = new TransformStream();
-      const agent: Agent = {
-        initialize: async () => ({ protocolVersion: PROTOCOL_VERSION, agentCapabilities: {} }),
-        newSession: async () => ({ sessionId: "sdk-session", modes: null, configOptions: [] }),
-        prompt: async () => ({ stopReason: "end_turn" }),
-        cancel: async () => undefined,
-      };
-      const agentConnection = new AgentSideConnection(() => agent, {
-        writable: agentToClient.writable,
-        readable: clientToAgent.readable,
-      });
+      const agentConnection = acpAgent()
+        .onRequest(acpMethods.agent.initialize, async () => ({
+          protocolVersion: PROTOCOL_VERSION,
+          agentCapabilities: {},
+        }))
+        .onRequest(acpMethods.agent.session.new, async () => ({
+          sessionId: "sdk-session",
+          modes: null,
+          configOptions: [],
+        }))
+        .onRequest(acpMethods.agent.session.prompt, async () => ({ stopReason: "end_turn" }))
+        .onNotification(acpMethods.agent.session.cancel, async () => undefined)
+        .connect({
+          writable: agentToClient.writable,
+          readable: clientToAgent.readable,
+        });
       void agentConnection;
       return {
         writable: clientToAgent.writable,
@@ -1208,15 +1228,14 @@ lines.on("line", (line) => {
         { optionId: "reject-once", name: "Reject", kind: "reject_once" },
       ],
     });
-    await waitForEvent(
+    const allowEvent = await waitForEvent(
       events,
-      (event) =>
-        event.type === "session.permission" && event.request.id === "permission:tool-allow",
+      (event) => event.type === "session.permission" && event.request.title === "Allow tool",
     );
     await connection.send({
       type: "session.permission",
       sessionId: "session-1",
-      permissionId: "permission:tool-allow",
+      permissionId: allowEvent.request.id,
       response: { behavior: "allow" },
     });
     await expect(allow).resolves.toEqual({
@@ -1239,14 +1258,14 @@ lines.on("line", (line) => {
         { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
       ],
     });
-    await waitForEvent(
+    const denyEvent = await waitForEvent(
       events,
-      (event) => event.type === "session.permission" && event.request.id === "permission:tool-deny",
+      (event) => event.type === "session.permission" && event.request.title === "Deny tool",
     );
     await connection.send({
       type: "session.permission",
       sessionId: "session-1",
-      permissionId: "permission:tool-deny",
+      permissionId: denyEvent.request.id,
       response: { behavior: "deny" },
     });
     await expect(deny).resolves.toEqual({
@@ -1287,10 +1306,10 @@ lines.on("line", (line) => {
           { optionId: "deny", name: "Deny", kind: "reject_once" },
         ],
       });
-      await waitForEvent(
+      const withdrawnEvent = await waitForEvent(
         events,
         (event) =>
-          event.type === "session.permission" && event.request.id === "permission:tool-withdrawn",
+          event.type === "session.permission" && event.request.title === "Reach example.org",
       );
 
       // The agent withdraws the request: its tool call ends without an answer.
@@ -1304,7 +1323,7 @@ lines.on("line", (line) => {
         events,
         (event) =>
           event.type === "session.permission_resolved" &&
-          event.permissionId === "permission:tool-withdrawn",
+          event.permissionId === withdrawnEvent.request.id,
       );
       await connection.close();
     },
@@ -1341,15 +1360,14 @@ lines.on("line", (line) => {
         { optionId: "reject-once", name: "Reject", kind: "reject_once" },
       ],
     });
-    await waitForEvent(
+    const explicitEvent = await waitForEvent(
       events,
-      (event) =>
-        event.type === "session.permission" && event.request.id === "permission:tool-explicit",
+      (event) => event.type === "session.permission" && event.request.title === "Explicit tool",
     );
     await connection.send({
       type: "session.permission",
       sessionId: "session-1",
-      permissionId: "permission:tool-explicit",
+      permissionId: explicitEvent.request.id,
       response: { behavior: "allow", selectedActionId: "missing" },
     });
     await expect(
@@ -1363,7 +1381,7 @@ lines.on("line", (line) => {
     await connection.send({
       type: "session.permission",
       sessionId: "session-1",
-      permissionId: "permission:tool-explicit",
+      permissionId: explicitEvent.request.id,
       response: { behavior: "allow", selectedActionId: "reject-once" },
     });
     await expect(
@@ -1379,7 +1397,7 @@ lines.on("line", (line) => {
     await connection.send({
       type: "session.permission",
       sessionId: "session-1",
-      permissionId: "permission:tool-explicit",
+      permissionId: explicitEvent.request.id,
       response: { behavior: "allow", selectedActionId: "allow-once" },
     });
     await expect(permission).resolves.toEqual({
@@ -3410,7 +3428,9 @@ it("sends extension requests from discovery and configure and preserves JSON-RPC
           });
           return { ...catalog, defaultModel: "vendor-model" };
         },
-        async configure(change, { request }) {
+        async configure(change, { request, sessionId, nativeSessionId }) {
+          expect(nativeSessionId).toBe("connector-session");
+          expect(sessionId).not.toBe(nativeSessionId);
           await expect(request("_example/select", { model: change.value })).rejects.toMatchObject({
             code: -32603,
             message: "Vendor rejected the selection",
@@ -3514,6 +3534,141 @@ it("rewrites the session-ready, notification and configure-commit config snapsho
   } finally {
     await connection.close();
   }
+});
+
+describe("compaction items from a transformer", () => {
+  const compaction: AcpTransformer = {
+    notification(notification) {
+      if (notification.method !== "vendor/compaction") return null;
+      const { status } = notification.params as { status: "loading" | "completed" };
+      return { type: "timeline", item: { type: "compaction", id: "compaction-1", status } };
+    },
+  };
+
+  /** Runs a prompt during which the agent reports `statuses`, then ends it as told. */
+  async function compactDuringPrompt(
+    statuses: ReadonlyArray<"loading" | "completed">,
+    ending: "end_turn" | "cancelled" | "error" | "interrupt",
+  ) {
+    let prompt: AcpRequestMessage | undefined;
+    const harness: ConnectorHarnessOptions = {
+      handleMessage(instance, message) {
+        if (!("method" in message)) return false;
+        if (message.method === "session/cancel" && prompt) {
+          instance.respond(prompt, { stopReason: "cancelled" });
+          return true;
+        }
+        if (message.method !== "session/prompt" || !("id" in message)) return false;
+        prompt = message as AcpRequestMessage;
+        for (const status of statuses) instance.notify("vendor/compaction", { status });
+        if (ending === "error") instance.reject(prompt, "compaction blew up");
+        else if (ending !== "interrupt") instance.respond(prompt, { stopReason: ending });
+        return true;
+      },
+    };
+    const { connection, events } = await openExtensionSession({
+      harness,
+      transformers: [compaction],
+    });
+    await sendPrompt(connection, "first");
+    if (ending === "interrupt") {
+      await waitForEvent(events, isCompaction);
+      await connection.send({
+        type: "session.interrupt",
+        requestId: "stop",
+        sessionId: "session-1",
+      });
+    }
+    await waitForEvent(events, isTurnEnd);
+    return events;
+  }
+
+  const isCompaction = (event: ProviderEvent) =>
+    event.type === "timeline.item" && event.item.type === "compaction";
+  const isTurnEnd = (event: ProviderEvent) =>
+    event.type === "session.turn" && event.state !== "started";
+  const compactionStatuses = (events: ProviderEvent[]) =>
+    events.flatMap((event) =>
+      event.type === "timeline.item" && event.item.type === "compaction" ? [event.item.status] : [],
+    );
+
+  it.each([
+    ["end_turn", "completed"],
+    ["cancelled", "canceled"],
+    ["error", "failed"],
+    ["interrupt", "canceled"],
+  ] as const)("settles a loading compaction on %s", async (ending, turnState) => {
+    const events = await compactDuringPrompt(["loading"], ending);
+
+    expect(events.find(isTurnEnd)).toMatchObject({ state: turnState });
+    expect(compactionStatuses(events)).toEqual(["loading", "completed"]);
+    expect(events.findLastIndex(isCompaction)).toBeLessThan(events.findIndex(isTurnEnd));
+  });
+
+  it("does not settle a compaction the agent already completed", async () => {
+    const events = await compactDuringPrompt(["loading", "completed"], "end_turn");
+
+    expect(compactionStatuses(events)).toEqual(["loading", "completed"]);
+  });
+
+  it("holds a deferred turn open until the compaction completes, then settles it", async () => {
+    const harness: ConnectorHarnessOptions = {
+      handleRequest(instance, request) {
+        if (request.method !== "session/prompt") return false;
+        notifySession(instance, {
+          sessionUpdate: "tool_call",
+          toolCallId: "job",
+          title: "Run background job",
+          status: "in_progress",
+        });
+        instance.respond(request, { stopReason: "end_turn" });
+        return true;
+      },
+    };
+    const { connection, events, agent } = await openExtensionSession({
+      harness,
+      transformers: [compaction],
+      acpOptions: { deferTurnOnRunningTools: { settleDelayMs: 10, quietLimitMs: 20 } },
+    });
+    await sendPrompt(connection, "run job");
+    await waitForEvent(
+      events,
+      (event) => event.type === "timeline.item" && event.item.type === "tool_call",
+    );
+    // Both settle delays are armed by the updates below, so the test decides when they elapse.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+
+    agent().notify("vendor/compaction", { status: "loading" });
+    notifySession(agent(), {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "job",
+      status: "completed",
+    });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "timeline.item" &&
+        event.item.type === "tool_call" &&
+        event.item.status === "completed",
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(events.some(isTurnEnd)).toBe(false);
+
+    agent().notify("vendor/compaction", { status: "completed" });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "timeline.item" &&
+        event.item.type === "compaction" &&
+        event.item.status === "completed",
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    await waitForEvent(events, isTurnEnd);
+    expect(compactionStatuses(events)).toEqual(["loading", "completed"]);
+  });
 });
 
 describe("deferTurnOnRunningTools", () => {
@@ -8055,7 +8210,6 @@ describe("ACP tool call rows", () => {
         await waitForEvent(events, (event) => event.type === "session.permission"),
       ).toMatchObject({
         request: {
-          id: "permission:edit-1",
           title: "Edit a.ts",
           detail: { type: "edit", filePath: "/repo/a.ts", oldString: "a", newString: "b" },
         },
@@ -8875,9 +9029,9 @@ describe("ACP form elicitation", () => {
     }
   });
 
-  it("declines url mode, unsupported schemas, out-of-turn requests, and mismatched sessions", async () => {
+  it("declines url mode, unsupported schemas, pre-session requests, and request-scoped elicitations", async () => {
     let duringOpenResult: unknown;
-    const { harness, connection, events } = await openSession({
+    const { connection, events } = await openSession({
       handleRequest(runtime, request) {
         if (request.method !== "session/new") return false;
         void runtime.request("elicitation/create", formPayload()).then((result) => {
@@ -8893,26 +9047,17 @@ describe("ACP form elicitation", () => {
       },
     });
     try {
-      // Out-of-turn during session/new
+      // Pre-session during session/new (no nativeSessionId yet)
       expect(duringOpenResult).toEqual({ action: "decline" });
-
-      // Out-of-turn while idle
-      const agent = harness.instances[1]!;
-      await expect(agent.request("elicitation/create", formPayload())).resolves.toEqual({
-        action: "decline",
-      });
       expect(events.some((e) => e.type === "session.permission")).toBe(false);
     } finally {
       await connection.close();
     }
 
-    // Active turn: mismatched sessionId, request-scoped, url mode, and number/integer schemas decline.
+    // Active turn: request-scoped, url mode, and number/integer schemas decline.
     const active = await openInTurn();
     try {
       const agent = active.harness.instances[1]!;
-      await expect(
-        agent.request("elicitation/create", formPayload({ sessionId: "other-session" })),
-      ).resolves.toEqual({ action: "decline" });
       await expect(
         agent.request("elicitation/create", {
           requestId: "req-1",
@@ -13157,6 +13302,513 @@ describe("ACP agent extension requests", () => {
   });
 });
 
+describe("ACP promptFormElicitation", () => {
+  function formElicitingTransformer(hooks?: {
+    onEnter?: () => void;
+    beforePrompt?: () => Promise<void>;
+  }) {
+    const outcomes: AcpFormElicitationResult[] = [];
+    const transformer: AcpTransformer = {
+      async request(request, context) {
+        if (request.method !== "_vendor/elicit") return { handled: false };
+        hooks?.onEnter?.();
+        await hooks?.beforePrompt?.();
+        const params = request.params as AcpFormElicitationRequest;
+        const response = await context.promptFormElicitation(params);
+        outcomes.push(response);
+        return { handled: true, result: response };
+      },
+    };
+    return { transformer, outcomes };
+  }
+
+  const richSchema: Record<string, JsonValue> = {
+    type: "object",
+    required: ["name", "confirm", "env", "targets"],
+    properties: {
+      name: { type: "string", title: "Name", description: "Release name" },
+      confirm: { type: "boolean", title: "Confirm", description: "Proceed?" },
+      env: {
+        type: "string",
+        title: "Environment",
+        description: "Target env",
+        enum: ["staging", "prod"],
+      },
+      targets: {
+        type: "array",
+        title: "Targets",
+        description: "Platforms",
+        items: {
+          anyOf: [
+            { const: "web", title: "Web" },
+            { const: "ios", title: "iOS" },
+          ],
+        },
+        minItems: 1,
+      },
+    },
+  };
+
+  /** A session whose running turn has a form waiting on the question card. */
+  async function openPendingForm(harness: ConnectorHarnessOptions = holdPrompts) {
+    const form = formElicitingTransformer();
+    const session = await openExtensionSession({ harness, transformers: [form.transformer] });
+    await sendPrompt(session.connection, "m-1");
+    await waitForEvent(session.events, (event) => event.type === "session.turn");
+    const reply = session.agent().request("_vendor/elicit", {
+      title: "deploy-mcp",
+      message: "Configure deployment",
+      requestedSchema: richSchema,
+    });
+    await waitForEvent(session.events, (event) => event.type === "session.permission");
+    const [permission] = permissionRequests(session.events);
+    return { ...session, reply, permission, outcomes: form.outcomes };
+  }
+
+  it("accepts string, boolean, enum, and multi-select fields with explicit title", async () => {
+    const { connection, events, reply, permission } = await openPendingForm();
+    expect(permission).toMatchObject({
+      name: "Question",
+      kind: "question",
+      title: "deploy-mcp",
+      description: "Configure deployment",
+    });
+
+    await connection.send({
+      type: "session.permission",
+      sessionId: "session-1",
+      permissionId: permission.id,
+      response: {
+        behavior: "allow",
+        updatedInput: {
+          answers: {
+            Name: "release-1",
+            Confirm: "Yes",
+            Environment: "prod",
+            Targets: "Web, iOS",
+          },
+        },
+      },
+    });
+
+    await expect(reply).resolves.toEqual({
+      action: "accept",
+      content: {
+        name: "release-1",
+        confirm: true,
+        env: "prod",
+        targets: ["web", "ios"],
+      },
+    });
+    expect(events).toContainEqual({
+      type: "session.permission_resolved",
+      sessionId: "session-1",
+      permissionId: permission.id,
+    });
+  });
+
+  it("declines when the user denies the form", async () => {
+    const { connection, reply, permission } = await openPendingForm();
+
+    await connection.send({
+      type: "session.permission",
+      sessionId: "session-1",
+      permissionId: permission.id,
+      response: { behavior: "deny" },
+    });
+
+    await expect(reply).resolves.toEqual({ action: "decline" });
+  });
+
+  it("cancels a pending form when the user stops the turn", async () => {
+    const { connection, events, reply } = await openPendingForm({
+      ...holdPrompts,
+      handleMessage(instance, message) {
+        if (!("method" in message) || message.method !== "session/cancel") return false;
+        instance.respond(heldPrompt(instance), { stopReason: "cancelled" });
+        return true;
+      },
+    });
+
+    await connection.send({
+      type: "session.interrupt",
+      requestId: "stop-1",
+      sessionId: "session-1",
+    });
+
+    await expect(reply).resolves.toEqual({ action: "cancel" });
+    expect(await turnEnded(events, "acp:m-1")).toMatchObject({ state: "canceled" });
+    expect(events.some((event) => event.type === "session.permission_resolved")).toBe(true);
+  });
+
+  it("cancels a pending form when the turn ends", async () => {
+    const { events, agent, reply } = await openPendingForm();
+
+    agent().respond(heldPrompt(agent()), { stopReason: "end_turn" });
+
+    await expect(reply).resolves.toEqual({ action: "cancel" });
+    expect(events.some((event) => event.type === "session.permission_resolved")).toBe(true);
+  });
+
+  it("cancels a pending form when the connection closes", async () => {
+    const { connection, reply } = await openPendingForm();
+
+    await connection.close();
+
+    await expect(reply).resolves.toEqual({ action: "cancel" });
+  });
+
+  it("cancels a pending form when the agent disconnects", async () => {
+    const { events, agent, outcomes } = await openPendingForm();
+
+    agent().closeFromAgent();
+
+    await waitForEvent(events, (event) => event.type === "session.runtime_failed");
+    await expect.poll(() => outcomes).toEqual([{ action: "cancel" }]);
+  });
+
+  it("cancels an open form when the agent withdraws the request", async () => {
+    const { events, agent, reply, permission } = await openPendingForm();
+
+    agent().notify("$/cancel_request", { requestId: agent().lastRequestId });
+
+    await expect(reply).resolves.toEqual({ action: "cancel" });
+    expect(events).toContainEqual({
+      type: "session.permission_resolved",
+      sessionId: "session-1",
+      permissionId: permission.id,
+    });
+  });
+
+  it("shows no form for a request withdrawn while the handler is still working", async () => {
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const { connection, events, agent } = await openExtensionSession({
+      harness: holdPrompts,
+      transformers: [
+        formElicitingTransformer({ onEnter: entered.resolve, beforePrompt: () => gate.promise })
+          .transformer,
+      ],
+    });
+    await sendPrompt(connection, "m-1");
+    await waitForEvent(events, (event) => event.type === "session.turn");
+    const reply = agent().request("_vendor/elicit", {
+      message: "Withdrawn form",
+      requestedSchema: richSchema,
+    });
+    const requestId = agent().lastRequestId;
+    await entered.promise;
+
+    agent().notify("$/cancel_request", { requestId });
+    // A later round trip proves the client has read the withdrawal.
+    await expect(agent().request("_vendor/unhandled", {})).rejects.toThrow();
+    gate.resolve();
+
+    await expect(reply).resolves.toEqual({ action: "cancel" });
+    expect(permissionRequests(events)).toEqual([]);
+  });
+
+  it("auto-declines unsupported schemas and out-of-turn requests without prompting", async () => {
+    let duringOpen: Promise<unknown> | undefined;
+    const openSessionResult = await openExtensionSession({
+      harness: {
+        handleRequest(instance, request) {
+          if (request.method !== "session/new") return false;
+          duringOpen = instance.request("_vendor/elicit", {
+            message: "During open",
+            requestedSchema: richSchema,
+          });
+          void duringOpen.then(() =>
+            instance.respond(request, { sessionId: "connector-session", configOptions: [] }),
+          );
+          return true;
+        },
+      },
+      transformers: [formElicitingTransformer().transformer],
+    });
+
+    await expect(duringOpen).resolves.toEqual({ action: "decline" });
+    await expect(
+      openSessionResult.agent().request("_vendor/elicit", {
+        message: "While idle",
+        requestedSchema: richSchema,
+      }),
+    ).resolves.toEqual({ action: "decline" });
+    expect(permissionRequests(openSessionResult.events)).toEqual([]);
+
+    const active = await openExtensionSession({
+      harness: holdPrompts,
+      transformers: [formElicitingTransformer().transformer],
+    });
+    await sendPrompt(active.connection, "m-1");
+    await waitForEvent(active.events, (event) => event.type === "session.turn");
+
+    for (const requestedSchema of [
+      { type: "object", properties: { count: { type: "number" } } },
+      { type: "object", properties: { count: { type: "integer" } } },
+      { type: "object", properties: {} },
+    ]) {
+      await expect(
+        active.agent().request("_vendor/elicit", {
+          message: "Unsupported",
+          requestedSchema,
+        }),
+      ).resolves.toEqual({ action: "decline" });
+    }
+    expect(permissionRequests(active.events)).toEqual([]);
+  });
+
+  it("cancels when the turn ends or stops while the handler is still working", async () => {
+    async function openGatedElicitation(
+      turnId: string,
+      harness: ConnectorHarnessOptions = holdPrompts,
+    ) {
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const session = await openExtensionSession({
+        harness,
+        transformers: [
+          formElicitingTransformer({
+            onEnter: entered.resolve,
+            beforePrompt: () => gate.promise,
+          }).transformer,
+        ],
+      });
+      await sendPrompt(session.connection, turnId);
+      await waitForEvent(session.events, (event) => event.type === "session.turn");
+      const reply = session.agent().request("_vendor/elicit", {
+        message: "Delayed form",
+        requestedSchema: richSchema,
+      });
+      await entered.promise;
+      return { ...session, reply, release: gate.resolve };
+    }
+
+    const ended = await openGatedElicitation("m-1");
+    ended.agent().respond(heldPrompt(ended.agent()), { stopReason: "end_turn" });
+    await turnEnded(ended.events, "acp:m-1");
+    ended.release();
+
+    await expect(ended.reply).resolves.toEqual({ action: "cancel" });
+    expect(permissionRequests(ended.events)).toEqual([]);
+
+    const stopped = await openGatedElicitation("m-2", {
+      ...holdPrompts,
+      handleMessage(instance, message) {
+        if (!("method" in message) || message.method !== "session/cancel") return false;
+        instance.respond(heldPrompt(instance), { stopReason: "cancelled" });
+        return true;
+      },
+    });
+    await stopped.connection.send({
+      type: "session.interrupt",
+      requestId: "stop-2",
+      sessionId: "session-1",
+    });
+    await turnEnded(stopped.events, "acp:m-2");
+    stopped.release();
+
+    await expect(stopped.reply).resolves.toEqual({ action: "cancel" });
+    expect(permissionRequests(stopped.events)).toEqual([]);
+  });
+
+  it("admits no new question once session.close has started", async () => {
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const closeRequested = Promise.withResolvers<void>();
+    let finishClose: (() => void) | undefined;
+    const lateAsker: AcpTransformer = {
+      async request(request, context) {
+        if (request.method !== "_vendor/ask_late") return { handled: false };
+        entered.resolve();
+        await gate.promise;
+        const permission = await context.promptPermission({
+          name: "vendor_question",
+          kind: "question",
+          title: "Continue?",
+        });
+        const form = await context.promptFormElicitation({
+          message: "Late form",
+          requestedSchema: richSchema,
+        });
+        return { handled: true, result: { permission: permission.behavior, form: form.action } };
+      },
+    };
+    const { connection, events, agent } = await openExtensionSession({
+      harness: {
+        handleRequest(instance, request) {
+          if (request.method === "session/prompt") return true;
+          if (request.method !== "session/close") return false;
+          finishClose = () => instance.respond(request, {});
+          closeRequested.resolve();
+          return true;
+        },
+      },
+      transformers: [lateAsker],
+    });
+    await sendPrompt(connection, "m-1");
+    await waitForEvent(events, (event) => event.type === "session.turn");
+    const delayed = agent().request("_vendor/ask_late", {});
+    await entered.promise;
+
+    await connection.send({ type: "session.close", requestId: "close-1", sessionId: "session-1" });
+    await closeRequested.promise;
+    gate.resolve();
+
+    await expect(delayed).resolves.toEqual({ permission: "deny", form: "cancel" });
+    await expect(
+      agent().request("session/request_permission", {
+        sessionId: "connector-session",
+        toolCall: { toolCallId: "call-1", title: "Run command" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }),
+    ).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    await expect(
+      agent().request("elicitation/create", {
+        sessionId: "connector-session",
+        mode: "form",
+        message: "Standard form",
+        requestedSchema: richSchema,
+      }),
+    ).resolves.toEqual({ action: "cancel" });
+    expect(permissionRequests(events)).toEqual([]);
+    finishClose?.();
+  });
+
+  // Writes with `fs` because closing fd 1 under `process.stdout` would leave that stream broken.
+  const pipeClosingAgent = `const fs = require("node:fs");
+const readline = require("node:readline");
+const lines = readline.createInterface({ input: process.stdin });
+const send = (message) => fs.writeSync(1, JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+lines.on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") send({ id, result: { protocolVersion: params.protocolVersion } });
+  else if (method === "session/new") send({ id, result: { sessionId: "native-pipe" } });
+  else if (method === "session/cancel") send({ id: "ask", method: "_vendor/ask_after_pipe" });
+  else if (method === "session/prompt") {
+    const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "on it" } };
+    send({ method: "session/update", params: { sessionId: "native-pipe", update } });
+  } else if (method === "_vendor/close_pipe") fs.closeSync(1);
+});
+`;
+
+  /** An agent process that stays alive after closing its output pipe on `_vendor/close_pipe`. */
+  async function openPipeClosingSession(transformer: AcpTransformer, acpOptions?: AcpOptions) {
+    const executable = await fakeAcp(pipeClosingAgent);
+    const connection = await runAcpProvider({
+      id: "pipe-closing",
+      label: "Pipe Closing",
+      command: [process.execPath, executable],
+      transformers: [transformer],
+      acpOptions,
+    }).connect({ versions: [1], capabilities: EXTENSION_HOST_CAPABILITIES });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    onTestFinished(() => connection.close());
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+    return { connection, events };
+  }
+
+  // On Windows, closing a child's stdout does not reach the parent until the child exits.
+  it.skipIf(process.platform === "win32")(
+    "asks nothing after the agent closes its pipe and before it exits",
+    async () => {
+      const answers: unknown[] = [];
+      const { connection, events } = await openPipeClosingSession({
+        async request(request, context) {
+          if (request.method !== "_vendor/ask_after_pipe") return { handled: false };
+          await context.request("_vendor/close_pipe", {}).catch(() => undefined);
+          answers.push(
+            await context.promptPermission({
+              name: "vendor_question",
+              kind: "question",
+              title: "Continue?",
+            }),
+            await context.promptFormElicitation({
+              message: "After the pipe",
+              requestedSchema: richSchema,
+            }),
+          );
+          return { handled: true, result: {} };
+        },
+      });
+
+      // Stop while idle reaches the agent, which asks with no turn to end.
+      await connection.send({
+        type: "session.interrupt",
+        requestId: "stop-1",
+        sessionId: "session-1",
+      });
+
+      await expect.poll(() => answers).toEqual([{ behavior: "deny" }, { action: "cancel" }]);
+      expect(permissionRequests(events)).toEqual([]);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each<[string, AcpOptions | undefined]>([
+    ["without deferred turns", undefined],
+    ["that steers pending prompts", { deferTurnOnRunningTools: { steerPendingPrompt: true } }],
+  ])(
+    "fails an in-flight steer when the pipe closes before the agent exits, for a provider %s",
+    async (_label, acpOptions) => {
+      const { connection, events } = await openPipeClosingSession(
+        {
+          async steer(_prompt, context) {
+            await context.request("_vendor/close_pipe", {}).catch(() => undefined);
+            return "pass";
+          },
+        },
+        acpOptions,
+      );
+      await sendPrompt(connection, "m-1");
+      await waitForEvent(
+        events,
+        (event) => event.type === "timeline.item" && event.item.type === "assistant_message",
+      );
+
+      await sendPrompt(connection, "m-2", "steer");
+
+      const result = await waitForEvent(
+        events,
+        (event) => event.type === "session.prompt_result" && event.clientMessageId === "m-2",
+      );
+      expect(result).toMatchObject({ result: { type: "failed" } });
+    },
+  );
+
+  it("gives request handlers the native session id once the agent has opened the session", async () => {
+    const seen: Array<string | undefined> = [];
+    let duringOpen: Promise<unknown> | undefined;
+    const { agent } = await openExtensionSession({
+      harness: {
+        handleRequest(instance, request) {
+          if (request.method !== "session/new") return false;
+          duringOpen = instance.request("_vendor/whoami", {});
+          void duringOpen.then(() =>
+            instance.respond(request, { sessionId: "connector-session", configOptions: [] }),
+          );
+          return true;
+        },
+      },
+      transformers: [
+        {
+          async request(request, context) {
+            if (request.method !== "_vendor/whoami") return { handled: false };
+            seen.push(context.nativeSessionId);
+            return { handled: true, result: {} };
+          },
+        },
+      ],
+    });
+
+    await duringOpen;
+    await agent().request("_vendor/whoami", {});
+
+    expect(seen).toEqual([undefined, "connector-session"]);
+  });
+});
+
 describe("ACP notifications from other native sessions", () => {
   function observingTransformer() {
     const observed: Array<{ method: string; params: JsonValue }> = [];
@@ -14197,6 +14849,314 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       }
     },
   );
+
+  it("preserves FIFO wire order, vendor fields, and zero console.error for interleaved unknown and foreign session/update variants", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    onTestFinished(() => errorSpy.mockRestore());
+
+    const recorded: string[] = [];
+    const { connection, events } = await openExtensionSession({
+      capabilities: ["prompt.message", "session.subsession"],
+      harness: {
+        handleRequest(instance, request) {
+          if (request.method !== "session/prompt") return false;
+          const frames = [
+            {
+              method: "session/update",
+              params: {
+                sessionId: "connector-session",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "before" },
+                  vendorId: "parent-v1",
+                },
+              },
+            },
+            {
+              method: "session/update",
+              params: {
+                sessionId: "connector-session",
+                update: { sessionUpdate: "subagent_spawned", subagent_id: "child-1" },
+              },
+            },
+            {
+              method: "session/update",
+              params: {
+                sessionId: "connector-session",
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call-1",
+                  title: "spawn",
+                  status: "in_progress",
+                },
+              },
+            },
+            {
+              method: "session/update",
+              params: {
+                sessionId: "connector-session",
+                update: {
+                  sessionUpdate: "subagent_finished",
+                  subagent_id: "child-1",
+                  status: "completed",
+                },
+              },
+            },
+            {
+              method: "_x.ai/custom",
+              params: { sessionId: "connector-session", seq: 5 },
+            },
+            {
+              method: "session/update",
+              params: {
+                sessionId: "connector-session",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "after" },
+                },
+              },
+            },
+            {
+              method: "session/update",
+              params: {
+                sessionId: "child-1",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "child-text" },
+                  vendorId: "child-v1",
+                },
+              },
+            },
+          ];
+          for (const frame of frames) instance.notify(frame.method, frame.params);
+          instance.respond(request, { stopReason: "end_turn" });
+          return true;
+        },
+      },
+      transformers: [
+        {
+          createSessionObserver: () => ({
+            onToolCall(call) {
+              recorded.push(`toolCall:${call.id}:${call.status}`);
+            },
+            onNotification({ method, params }) {
+              const p = params as {
+                sessionId?: string;
+                seq?: number;
+                update?: {
+                  sessionUpdate?: string;
+                  subagent_id?: string;
+                  toolCallId?: string;
+                  vendorId?: string;
+                  content?: { text?: string };
+                };
+              };
+              const detail =
+                p.update?.content?.text ?? p.update?.subagent_id ?? p.update?.toolCallId ?? p.seq;
+              const tag = p.update?.sessionUpdate ?? "";
+              const vendor = p.update?.vendorId ? `@${p.update.vendorId}` : "";
+              recorded.push(
+                `notify:${method}:${p.sessionId}${tag ? `:${tag}` : ""}:${String(detail)}${vendor}`,
+              );
+            },
+          }),
+        },
+      ],
+    });
+    await sendPrompt(connection, "msg-1");
+    await waitForEvent(
+      events,
+      (event) => event.type === "session.turn" && event.state === "completed",
+    );
+
+    expect(recorded).toEqual([
+      "notify:session/update:connector-session:agent_message_chunk:before@parent-v1",
+      "notify:session/update:connector-session:subagent_spawned:child-1",
+      "toolCall:call-1:in_progress",
+      "notify:session/update:connector-session:tool_call:call-1",
+      "notify:session/update:connector-session:subagent_finished:child-1",
+      "notify:_x.ai/custom:connector-session:5",
+      "notify:session/update:connector-session:agent_message_chunk:after",
+      "notify:session/update:child-1:agent_message_chunk:child-text@child-v1",
+    ]);
+    const parentText = events
+      .flatMap((event) =>
+        event.type === "timeline.item" && event.item.type === "assistant_message"
+          ? [event.item.text]
+          : [],
+      )
+      .join("");
+    expect(parentText).not.toContain("child-text");
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("still validates malformed known session/update variants", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    onTestFinished(() => errorSpy.mockRestore());
+
+    const seen: string[] = [];
+    const { connection, events } = await openExtensionSession({
+      capabilities: ["prompt.message", "session.subsession"],
+      harness: {
+        handleRequest(instance, request) {
+          if (request.method !== "session/prompt") return false;
+          // Missing required `content` on a known variant.
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: { sessionUpdate: "agent_message_chunk" },
+          });
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "recovered" },
+            },
+          });
+          instance.respond(request, { stopReason: "end_turn" });
+          return true;
+        },
+      },
+      transformers: [
+        {
+          createSessionObserver: () => ({
+            onNotification({ params }) {
+              const p = params as {
+                update?: { sessionUpdate?: string; content?: { text?: string } };
+              };
+              seen.push(`${p.update?.sessionUpdate}:${p.update?.content?.text ?? "missing"}`);
+            },
+          }),
+        },
+      ],
+    });
+    await sendPrompt(connection, "msg-1");
+    await waitForEvent(
+      events,
+      (event) => event.type === "session.turn" && event.state === "completed",
+    );
+
+    expect(errorSpy).toHaveBeenCalled();
+    expect(seen).toEqual(["agent_message_chunk:recovered"]);
+  });
+
+  it("keeps post-response tool calls, bypassed updates, and vendor notifications in FIFO order without blocking vendor requests during config", async () => {
+    const observed: string[] = [];
+    let pingReply: unknown;
+    const { connection } = await openExtensionSession({
+      capabilities: [
+        "prompt.message",
+        "session.configure",
+        "session.persistence",
+        "session.subsession",
+      ],
+      acpOptions: {
+        loadReplayQuietPeriodMs: 100,
+        loadReplayEndsAtResponse: (agentInfo) => agentInfo?.version === "2.0.0",
+      },
+      open: {
+        history: "replay",
+        persistence: { version: 1, data: { sessionId: "connector-session" } },
+        config: {
+          cwd: process.cwd(),
+          env: {},
+          mcpServers: {},
+          settings: {},
+          persist: true,
+          model: "b",
+        },
+      },
+      harness: {
+        handleRequest(instance, request) {
+          const configOptions = [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "a",
+              options: [
+                { name: "A", value: "a" },
+                { name: "B", value: "b" },
+              ],
+            },
+          ];
+          if (request.method === "initialize") {
+            instance.respond(request, {
+              protocolVersion: PROTOCOL_VERSION,
+              agentInfo: { name: "Test ACP", version: "2.0.0" },
+              agentCapabilities: { loadSession: true },
+            });
+            return true;
+          }
+          if (request.method === "session/load") {
+            instance.respond(request, { configOptions });
+            return true;
+          }
+          if (request.method === "session/set_config_option") {
+            // Send all three post-response notification paths while observerBacklog is still active,
+            // then wait for a vendor request before answering config so any lane deadlock fails.
+            instance.notify("session/update", {
+              sessionId: "connector-session",
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "call-restore",
+                title: "restore",
+                status: "in_progress",
+              },
+            });
+            instance.notify("session/update", {
+              sessionId: "connector-session",
+              update: { sessionUpdate: "subagent_finished", subagent_id: "child-1" },
+            });
+            instance.notify("_x.ai/custom", {
+              sessionId: "connector-session",
+              seq: 3,
+            });
+            void instance.request("_x.ai/ping", {}).then((reply) => {
+              pingReply = reply;
+              instance.respond(request, {
+                configOptions: [{ ...configOptions[0]!, currentValue: "b" }],
+              });
+              return undefined;
+            });
+            return true;
+          }
+          return false;
+        },
+      },
+      transformers: [
+        {
+          async request(request) {
+            if (request.method !== "_x.ai/ping") return { handled: false };
+            return { handled: true, result: { ok: true } };
+          },
+          createSessionObserver: () => ({
+            onToolCall(call) {
+              observed.push(`toolCall:${call.id}:${call.status}`);
+            },
+            onNotification({ method, params }) {
+              const p = params as {
+                seq?: number;
+                update?: { sessionUpdate?: string; toolCallId?: string; subagent_id?: string };
+              };
+              const detail = p.update?.toolCallId ?? p.update?.subagent_id ?? p.seq;
+              const tag = p.update?.sessionUpdate ?? "";
+              observed.push(`notify:${method}${tag ? `:${tag}` : ""}:${String(detail)}`);
+            },
+          }),
+        },
+      ],
+    });
+    await vi.waitFor(() => expect(observed).toHaveLength(4));
+    await connection.close();
+    expect(pingReply).toEqual({ ok: true });
+    expect(observed).toEqual([
+      "toolCall:call-restore:in_progress",
+      "notify:session/update:tool_call:call-restore",
+      "notify:session/update:subagent_finished:child-1",
+      "notify:_x.ai/custom:3",
+    ]);
+  });
 });
 
 describe("ACP tool call presenter for session observers", () => {
@@ -14347,5 +15307,591 @@ describe("ACP tool call presenter for session observers", () => {
       { title: "one", input: { command: "one" } },
       { title: "two", input: { command: "two" } },
     ]);
+  });
+});
+
+describe("ACP permission ownership, auto-accept, elicitations, and post-prompt updates", () => {
+  it("isolates parent and child permissions with the same toolCallId and preserves child permissions on parent turn end/cancel", async () => {
+    let promptRequest: AcpRequestMessage | null = null;
+    const harness = connectorHarness({
+      handleRequest(_runtime, request) {
+        if (request.method === "session/prompt") {
+          promptRequest = request;
+          return true;
+        }
+        return false;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+    }).connect({ versions: [1], capabilities: ["prompt.message", "permission"] });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "session-1",
+      prompt: {
+        clientMessageId: "parent-turn",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "go" }] },
+      },
+    });
+    await expect.poll(() => promptRequest).not.toBeNull();
+    const agent = harness.instances[1]!;
+
+    const parentOutcome = agent.request("session/request_permission", {
+      sessionId: "connector-session",
+      toolCall: { toolCallId: "call_001", title: "Parent call", status: "pending" },
+      options: [
+        { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    const childOutcome = agent.request("session/request_permission", {
+      sessionId: "child-session",
+      toolCall: { toolCallId: "call_001", title: "Child call", status: "pending" },
+      options: [
+        { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    const permissionEvents = () =>
+      events.filter(
+        (event): event is Extract<ProviderEvent, { type: "session.permission" }> =>
+          event.type === "session.permission",
+      );
+    await expect.poll(() => permissionEvents().length).toBe(2);
+    const parentEvent = permissionEvents().find((event) => event.request.title === "Parent call")!;
+    const childEvent = permissionEvents().find((event) => event.request.title === "Child call")!;
+    expect(parentEvent.request.id).not.toBe(childEvent.request.id);
+    expect(parentEvent.turnId).toBe("acp:parent-turn");
+    expect(childEvent.turnId).toBeNull();
+
+    // Parent tool completion does not drop child permission sharing the same toolCallId.
+    agent.notify("session/update", {
+      sessionId: "connector-session",
+      update: { sessionUpdate: "tool_call_update", toolCallId: "call_001", status: "completed" },
+    });
+    await expect(parentOutcome).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.permission_resolved" &&
+          event.permissionId === childEvent.request.id,
+      ),
+    ).toBe(false);
+
+    // Parent prompt completes; child permission stays open.
+    agent.respond(promptRequest!, { stopReason: "end_turn" });
+    await waitForEvent(
+      events,
+      (event) => event.type === "session.turn" && event.state === "completed",
+    );
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.permission_resolved" &&
+          event.permissionId === childEvent.request.id,
+      ),
+    ).toBe(false);
+
+    // Post-prompt parent interrupt does not cancel child permission either.
+    await connection.send({
+      type: "session.interrupt",
+      requestId: "stop-post-prompt",
+      sessionId: "session-1",
+    });
+    await waitForEvent(
+      events,
+      (event) => event.type === "request.completed" && event.requestId === "stop-post-prompt",
+    );
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.permission_resolved" &&
+          event.permissionId === childEvent.request.id,
+      ),
+    ).toBe(false);
+
+    await connection.send({
+      type: "session.permission",
+      sessionId: "session-1",
+      permissionId: childEvent.request.id,
+      response: { behavior: "allow" },
+    });
+    await expect(childOutcome).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    });
+  });
+
+  it("drops only a child permission when its child tool completes while the parent permission stays open", async () => {
+    const harness = connectorHarness();
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+    }).connect({ versions: [1], capabilities: ["prompt.message", "permission"] });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+    const agent = harness.instances[1]!;
+
+    const parentOutcome = agent.request("session/request_permission", {
+      sessionId: "connector-session",
+      toolCall: { toolCallId: "shared-call", title: "Parent shared", status: "pending" },
+      options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }],
+    });
+    const childOutcome = agent.request("session/request_permission", {
+      sessionId: "child-session",
+      toolCall: { toolCallId: "shared-call", title: "Child shared", status: "pending" },
+      options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }],
+    });
+    const parentEvent = await waitForEvent(
+      events,
+      (event): event is Extract<ProviderEvent, { type: "session.permission" }> =>
+        event.type === "session.permission" && event.request.title === "Parent shared",
+    );
+    const childEvent = await waitForEvent(
+      events,
+      (event): event is Extract<ProviderEvent, { type: "session.permission" }> =>
+        event.type === "session.permission" && event.request.title === "Child shared",
+    );
+
+    agent.notify("session/update", {
+      sessionId: "child-session",
+      update: { sessionUpdate: "tool_call_update", toolCallId: "shared-call", status: "completed" },
+    });
+    await expect(childOutcome).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === childEvent.request.id,
+    );
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.permission_resolved" &&
+          event.permissionId === parentEvent.request.id,
+      ),
+    ).toBe(false);
+
+    await connection.send({
+      type: "session.permission",
+      sessionId: "session-1",
+      permissionId: parentEvent.request.id,
+      response: { behavior: "allow" },
+    });
+    await expect(parentOutcome).resolves.toEqual({
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    });
+  });
+
+  it("completes a deferred parent turn when its root tool ends while a child form stays open", async () => {
+    let promptRequest: AcpRequestMessage | null = null;
+    const harness = connectorHarness({
+      handleRequest(_runtime, request) {
+        if (request.method === "session/prompt") {
+          promptRequest = request;
+          return true;
+        }
+        return false;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+      acpOptions: {
+        deferTurnOnRunningTools: { settleDelayMs: 25, quietLimitMs: 1_000 },
+      },
+    }).connect({ versions: [1], capabilities: ["prompt.message", "permission"] });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "session-1",
+      prompt: {
+        clientMessageId: "deferred-parent",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "spawn child" }] },
+      },
+    });
+    await expect.poll(() => promptRequest).not.toBeNull();
+    const agent = harness.instances[1]!;
+
+    agent.notify("session/update", {
+      sessionId: "connector-session",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "root-bg-tool",
+        title: "Background work",
+        status: "in_progress",
+      },
+    });
+    agent.respond(promptRequest!, { stopReason: "end_turn" });
+
+    const childForm = agent.request("elicitation/create", {
+      sessionId: "child-session",
+      mode: "form",
+      message: "Child form",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          choice: {
+            type: "string",
+            title: "Pick",
+            oneOf: [{ const: "a", title: "Alpha" }],
+          },
+        },
+      },
+    });
+    const childFormEvent = await waitForEvent(
+      events,
+      (event): event is Extract<ProviderEvent, { type: "session.permission" }> =>
+        event.type === "session.permission",
+    );
+    expect(childFormEvent.turnId).toBeNull();
+
+    agent.notify("session/update", {
+      sessionId: "connector-session",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "root-bg-tool",
+        status: "completed",
+      },
+    });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.turn" &&
+        event.turnId === "acp:deferred-parent" &&
+        event.state === "completed",
+    );
+
+    await connection.send({
+      type: "session.permission",
+      sessionId: "session-1",
+      permissionId: childFormEvent.request.id,
+      response: { behavior: "deny" },
+    });
+    await expect(childForm).resolves.toEqual({ action: "decline" });
+  });
+
+  it("auto-accepts non-root permissions when autoAcceptMode is active", async () => {
+    const harness = connectorHarness({
+      configOptions: [
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue: "ask",
+          options: [{ value: "ask", name: "Ask" }],
+        },
+      ],
+    });
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+      acpOptions: {
+        autoAcceptMode: {
+          mode: { id: "full-access", label: "Full access", isUnattended: true },
+          nativeMode: "ask",
+          default: true,
+        },
+      },
+    }).connect({ versions: [1], capabilities: ["prompt.message", "permission"] });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+
+    const childOutcome = await harness.instances[1]!.request("session/request_permission", {
+      sessionId: "child-session",
+      toolCall: { toolCallId: "child-auto", title: "Child tool", status: "pending" },
+      options: [
+        { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+        { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    expect(childOutcome).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+    expect(events.some((event) => event.type === "session.permission")).toBe(false);
+  });
+
+  it("allows child and post-prompt elicitations after a completed prompt and cancels on $/cancel_request", async () => {
+    let promptRequest: AcpRequestMessage | null = null;
+    const harness = connectorHarness({
+      handleRequest(_runtime, request) {
+        if (request.method === "session/prompt") {
+          promptRequest = request;
+          return true;
+        }
+        return false;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+    }).connect({ versions: [1], capabilities: ["prompt.message", "permission"] });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+    const agent = harness.instances[1]!;
+
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "session-1",
+      prompt: {
+        clientMessageId: "turn-done",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "first" }] },
+      },
+    });
+    await expect.poll(() => promptRequest).not.toBeNull();
+    agent.respond(promptRequest!, { stopReason: "end_turn" });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.turn" &&
+        event.turnId === "acp:turn-done" &&
+        event.state === "completed",
+    );
+
+    const schema = {
+      type: "object",
+      properties: {
+        choice: {
+          type: "string",
+          title: "Pick",
+          oneOf: [
+            { const: "a", title: "Alpha" },
+            { const: "b", title: "Beta" },
+          ],
+        },
+      },
+    };
+
+    // Post-prompt root elicitation
+    const rootRequest = agent.request("elicitation/create", {
+      sessionId: "connector-session",
+      mode: "form",
+      message: "Post-prompt question",
+      requestedSchema: schema,
+    });
+    const rootEvent = await waitForEvent(
+      events,
+      (event): event is Extract<ProviderEvent, { type: "session.permission" }> =>
+        event.type === "session.permission",
+    );
+    expect(rootEvent.turnId).toBeUndefined();
+    await connection.send({
+      type: "session.permission",
+      sessionId: "session-1",
+      permissionId: rootEvent.request.id,
+      response: { behavior: "deny" },
+    });
+    await expect(rootRequest).resolves.toEqual({ action: "decline" });
+
+    // Child elicitation cancelled by $/cancel_request using the captured outgoing request id.
+    const childOutcome = agent.request("elicitation/create", {
+      sessionId: "child-session",
+      mode: "form",
+      message: "Child question",
+      requestedSchema: schema,
+    });
+    const childRequestId = agent.lastRequestId;
+    expect(childRequestId).not.toBeNull();
+    const childEvent = await waitForEvent(
+      events,
+      (event): event is Extract<ProviderEvent, { type: "session.permission" }> =>
+        event.type === "session.permission" && event.request.id !== rootEvent.request.id,
+    );
+    expect(childEvent.turnId).toBeNull();
+    agent.notify("$/cancel_request", { requestId: childRequestId });
+    await expect(childOutcome).resolves.toEqual({ action: "cancel" });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === childEvent.request.id,
+    );
+  });
+
+  it("delivers post-prompt parent agent_message_chunk and usage_update after a completed prompt", async () => {
+    let promptRequest: AcpRequestMessage | null = null;
+    const harness = connectorHarness({
+      handleRequest(_runtime, request) {
+        if (request.method === "session/prompt") {
+          promptRequest = request;
+          return true;
+        }
+        return false;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+    }).connect({ versions: [1], capabilities: ["prompt.message", "permission"] });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+
+    const agent = harness.instances[1]!;
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "session-1",
+      prompt: {
+        clientMessageId: "turn-complete",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "first" }] },
+      },
+    });
+    await expect.poll(() => promptRequest).not.toBeNull();
+    agent.respond(promptRequest!, { stopReason: "end_turn" });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.turn" &&
+        event.turnId === "acp:turn-complete" &&
+        event.state === "completed",
+    );
+
+    agent.notify("session/update", {
+      sessionId: "connector-session",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "post-prompt plugin text" },
+      },
+    });
+    agent.notify("session/update", {
+      sessionId: "connector-session",
+      update: {
+        sessionUpdate: "usage_update",
+        used: 345,
+        size: 5000,
+      },
+    });
+
+    await expect(
+      waitForEvent(
+        events,
+        (event) =>
+          event.type === "timeline.item" &&
+          event.item.type === "assistant_message" &&
+          event.item.text === "post-prompt plugin text",
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      waitForEvent(
+        events,
+        (event) =>
+          event.type === "session.usage" &&
+          event.usage.contextWindowUsedTokens === 345 &&
+          event.usage.contextWindowMaxTokens === 5000,
+      ),
+    ).resolves.toBeDefined();
+  });
+
+  it("declines form elicitations during session/load before session.ready", async () => {
+    let duringLoadResult: unknown;
+    const harness = connectorHarness({
+      capabilities: { loadSession: true },
+      handleRequest(runtime, request) {
+        if (request.method !== "session/load") return false;
+        void runtime
+          .request("elicitation/create", {
+            sessionId: "connector-session",
+            mode: "form",
+            message: "Early form",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                choice: { type: "string", title: "Pick", oneOf: [{ const: "a", title: "Alpha" }] },
+              },
+            },
+          })
+          .then((result) => {
+            duringLoadResult = result;
+            runtime.respond(request, {});
+            return undefined;
+          });
+        return true;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+    }).connect({
+      versions: [1],
+      capabilities: ["prompt.message", "permission", "session.persistence"],
+    });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send({
+      ...openInput(),
+      requestId: "open-load",
+      persistence: { version: 1, data: { sessionId: "connector-session" } },
+      history: "skip",
+    });
+    await waitForEvent(events, (event) => event.type === "session.ready");
+    expect(duringLoadResult).toEqual({ action: "decline" });
+    expect(events.some((event) => event.type === "session.permission")).toBe(false);
+  });
+
+  it("emits session.permission_resolved for a pending child permission on unexpected transport EOF", async () => {
+    const harness = connectorHarness();
+    const connection = await runAcpProvider({
+      id: "sdk-acp",
+      label: "SDK ACP",
+      connector: harness.connector,
+    }).connect({ versions: [1], capabilities: ["prompt.message", "permission"] });
+    onTestFinished(() => connection.close());
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    await connection.send(openInput());
+    await waitForEvent(events, (event) => event.type === "session.ready");
+    const agent = harness.instances[1]!;
+
+    void agent.request("session/request_permission", {
+      sessionId: "child-session",
+      toolCall: { toolCallId: "child-eof", title: "Child EOF", status: "pending" },
+      options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }],
+    });
+    const childEvent = await waitForEvent(
+      events,
+      (event): event is Extract<ProviderEvent, { type: "session.permission" }> =>
+        event.type === "session.permission",
+    );
+
+    agent.closeFromAgent();
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === childEvent.request.id,
+    );
   });
 });

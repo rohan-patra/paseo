@@ -75,7 +75,7 @@ import {
   type ProviderRuntimeSettings,
   type ResolvedProviderLaunch,
 } from "../../provider-launch-config.js";
-import { renderPromptAttachmentAsText } from "../../prompt-attachments.js";
+import { hasImagePathsAttachment, renderPromptAttachmentAsText } from "../../prompt-attachments.js";
 import { composeAgentSystemPrompt } from "../../system-prompt.js";
 import {
   buildBinaryDiagnosticRows,
@@ -167,6 +167,13 @@ const PI_BINARY_COMMAND = process.env.PI_COMMAND ?? process.env.PI_ACP_PI_COMMAN
 const PASEO_PI_TREE_EXTENSION_COMMAND = "paseo_tree";
 const PASEO_PI_CAPTURE_EXTENSION_COMMAND = "paseo_capture_entries";
 const PASEO_PI_RELOAD_EXTENSION_COMMAND = "paseo_reload";
+// Extension commands Paseo registers for its own bridges. They stay callable through
+// runtimeSession.prompt(), but are not user-facing slash commands and must not appear in autocomplete.
+const PASEO_PI_INTERNAL_EXTENSION_COMMANDS: ReadonlySet<string> = new Set([
+  PASEO_PI_TREE_EXTENSION_COMMAND,
+  PASEO_PI_CAPTURE_EXTENSION_COMMAND,
+  PASEO_PI_RELOAD_EXTENSION_COMMAND,
+]);
 const PASEO_PI_REWIND_ENTRY_TYPE = "paseo_rewind";
 const PASEO_PI_ENTRY_CAPTURE_MARKER = "PASEO_ENTRY_CAPTURE";
 const PASEO_PI_SUBMITTED_USER_ENTRY_MARKER = "PASEO_SUBMITTED_USER_ENTRY";
@@ -218,6 +225,10 @@ function mapPiCommandKind(source: PiRpcSlashCommand["source"]): AgentSlashComman
   return "command";
 }
 
+function isPaseoInternalExtensionCommand(command: PiRpcSlashCommand): boolean {
+  return command.source === "extension" && PASEO_PI_INTERNAL_EXTENSION_COMMANDS.has(command.name);
+}
+
 function mapPiSlashCommands(
   commands: readonly PiRpcSlashCommand[],
   handledCommands: readonly AgentSlashCommand[] = PI_HANDLED_BUILTIN_SLASH_COMMANDS,
@@ -226,6 +237,9 @@ function mapPiSlashCommands(
     handledCommands.map((command) => [command.name, { ...command }]),
   );
   for (const command of commands) {
+    if (isPaseoInternalExtensionCommand(command)) {
+      continue;
+    }
     const knownCommand = mappedCommands.get(command.name);
     mappedCommands.set(command.name, {
       name: command.name,
@@ -436,6 +450,7 @@ async function convertPromptInput(
   const textParts: string[] = [];
   const images: PiImageContent[] = [];
   const forwardImages = piModelSupportsImageInput(options.model);
+  const omitTextOnlyImageHints = !forwardImages && hasImagePathsAttachment(prompt);
 
   for (const block of prompt) {
     if (block.type === "text") {
@@ -450,7 +465,7 @@ async function convertPromptInput(
           data: block.data,
           mimeType: block.mimeType,
         });
-      } else {
+      } else if (!omitTextOnlyImageHints) {
         textParts.push(await renderTextOnlyImageHint(block));
       }
       continue;
