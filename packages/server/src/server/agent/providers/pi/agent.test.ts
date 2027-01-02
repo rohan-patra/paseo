@@ -3464,10 +3464,39 @@ describe("PiRpcAgentSession", () => {
       delayMs: 2000,
       errorMessage: "Request timed out.",
     });
+    fakeSession.emit({
+      type: "auto_retry_start",
+      attempt: 2,
+      maxAttempts: 3,
+      delayMs: 4000,
+      errorMessage: "Still timing out.",
+    });
 
-    expect(events.timelineItems()).toContainEqual({
-      type: "error",
-      message: "Provider retry (attempt 1): Request timed out.",
+    const retryItems = events
+      .timelineItems()
+      .filter((item) => item.type === "tool_call" && item.name === "pi_retry");
+    expect(retryItems).toHaveLength(2);
+    expect(events.timelineItems().filter((item) => item.type === "error")).toEqual([]);
+    const [firstRetry, secondRetry] = retryItems;
+    expect(secondRetry.callId).toBe(firstRetry.callId);
+    expect(firstRetry).toMatchObject({
+      status: "running",
+      error: null,
+      detail: {
+        type: "plain_text",
+        label: "Provider retry (attempt 1): Request timed out.",
+        icon: "sparkles",
+      },
+      metadata: { synthetic: true, source: "pi_stream_retry" },
+    });
+    expect(secondRetry).toMatchObject({
+      status: "running",
+      error: null,
+      detail: {
+        type: "plain_text",
+        label: "Provider retry (attempt 2): Still timing out.",
+        icon: "sparkles",
+      },
     });
     expect(events.turnLifecycleEvents()).toEqual([{ type: "turn_started", turnId }]);
 
@@ -3482,9 +3511,21 @@ describe("PiRpcAgentSession", () => {
       },
       willRetry: false,
     });
-    fakeSession.emit({ type: "auto_retry_end", success: true, attempt: 1 });
+    fakeSession.emit({ type: "auto_retry_end", success: true, attempt: 2 });
     fakeSession.settleTurn();
 
+    expect(
+      events
+        .timelineItems()
+        .findLast((item) => item.type === "tool_call" && item.callId === firstRetry.callId),
+    ).toMatchObject({
+      type: "tool_call",
+      callId: firstRetry.callId,
+      name: "pi_retry",
+      status: "completed",
+      error: null,
+      detail: { type: "plain_text", label: "Reconnected", icon: "sparkles" },
+    });
     expect(events.turnLifecycleEvents()).toEqual([
       { type: "turn_started", turnId },
       { type: "turn_completed", turnId },
@@ -3535,9 +3576,14 @@ describe("PiRpcAgentSession", () => {
     });
 
     expect(events.turnLifecycleEvents()).toEqual([{ type: "turn_started", turnId }]);
-    expect(events.timelineItems()).toContainEqual({
-      type: "error",
-      message: "Provider retry (attempt 1): Request timed out.",
+    const retryRows = events
+      .timelineItems()
+      .filter((item) => item.type === "tool_call" && item.name === "pi_retry");
+    expect(retryRows).toHaveLength(2);
+    expect(retryRows[1].callId).toBe(retryRows[0].callId);
+    expect(retryRows[1]).toMatchObject({
+      status: "failed",
+      error: "Insufficient quota.",
     });
 
     fakeSession.settleTurn();
@@ -3546,6 +3592,97 @@ describe("PiRpcAgentSession", () => {
       { type: "turn_started", turnId },
       { type: "turn_failed", turnId },
     ]);
+  });
+
+  test.each([
+    { abort: "succeeds", status: "canceled" },
+    { abort: "rejects", status: "failed" },
+  ])(
+    "settles the retry row of an autonomous run when Stop's abort $abort",
+    async ({ abort, status }) => {
+      const { pi, session, events } = await createSession();
+      const fakeSession = pi.latestSession();
+      // A run Pi starts by itself has no Paseo turn.
+      fakeSession.emit({ type: "agent_start" });
+      fakeSession.emit({ type: "turn_start" });
+      fakeSession.emit({
+        type: "auto_retry_start",
+        attempt: 1,
+        maxAttempts: 3,
+        delayMs: 2000,
+        errorMessage: "Request timed out.",
+      });
+      if (abort === "rejects") {
+        fakeSession.abort = async () => {
+          fakeSession.finishAgentRun({
+            message: {
+              role: "assistant",
+              provider: "test-provider",
+              model: "test-model",
+              stopReason: "error",
+              errorMessage: "Provider failed.",
+              content: [],
+            },
+          });
+          throw new Error("abort rejected");
+        };
+      }
+
+      await session.interrupt().catch(() => undefined);
+
+      expect(
+        events
+          .timelineItems()
+          .findLast((item) => item.type === "tool_call" && item.name === "pi_retry"),
+      ).toMatchObject({ status });
+    },
+  );
+
+  test("flushing pre-retry buffered content on interrupt does not mark an active retry reconnected", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    await session.startTurn("hello");
+
+    fakeSession.emit({ type: "turn_start" });
+    // Keep contentIndex 0 open so contentIndex 1 stays buffered inside MessageContentStream
+    // until interrupt() flushes it via finish().
+    fakeSession.emit({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_start", contentIndex: 0 },
+      message: { role: "assistant", responseId: "resp-1" },
+    });
+    fakeSession.emit({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "buffered partial" },
+      message: { role: "assistant", responseId: "resp-1" },
+    });
+    expect(events.timelineItems().filter((item) => item.type === "assistant_message")).toHaveLength(
+      0,
+    );
+
+    fakeSession.emit({
+      type: "auto_retry_start",
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 1000,
+      errorMessage: "Stream interrupted",
+    });
+
+    await session.interrupt();
+
+    expect(events.timelineItems().filter((item) => item.type === "assistant_message")).toEqual([
+      expect.objectContaining({ type: "assistant_message", text: "buffered partial" }),
+    ]);
+    const retryRows = events
+      .timelineItems()
+      .filter((item) => item.type === "tool_call" && item.name === "pi_retry");
+    expect(retryRows).toHaveLength(2);
+    expect(retryRows[1]).toMatchObject({
+      callId: retryRows[0].callId,
+      status: "canceled",
+      error: null,
+      detail: { type: "plain_text", label: "Provider retry (attempt 1): Stream interrupted" },
+    });
   });
 
   test("completes legacy Pi turns that have no settlement metadata", async () => {

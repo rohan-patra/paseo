@@ -32,7 +32,11 @@ import type {
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
-import { basename, resolve } from "node:path";
+import { resolve } from "node:path";
+import {
+  matchesSessionQuery,
+  normalizeImportSessionQuery,
+} from "@getpaseo/plugin/internal/session-search";
 import { stat } from "node:fs/promises";
 import {
   AGENT_LIFECYCLE_STATUSES,
@@ -132,7 +136,6 @@ import {
 } from "./agent-storage.js";
 import {
   buildProviderSwitchHandoff,
-  HANDOFF_TAIL_LIMIT,
   prependHandoffAttachment,
   promptHasChatHistoryAttachment,
   renderProviderPromptText,
@@ -2400,6 +2403,7 @@ export class AgentManager {
   async listImportableSessions(
     options?: ImportablePersistedAgentQueryOptions,
   ): Promise<ManagedImportableSessionsResult> {
+    const query = normalizeImportSessionQuery(options?.query);
     const providerEntries = Array.from(this.clients.entries()).filter(
       ([provider, client]) =>
         client.capabilities.supportsSessionListing &&
@@ -2423,7 +2427,7 @@ export class AgentManager {
           );
           return {
             sessions: sessions
-              .filter((session) => matchesImportableSessionQuery(session, options?.query))
+              .filter((session) => matchesImportableSessionQuery(session, query))
               .map((session) => Object.assign(session, { provider })),
             error: null,
           };
@@ -3807,11 +3811,6 @@ export class AgentManager {
     agentTitle: string | null,
     cwd: string,
   ) {
-    const beforePage = await this.timeline.fetch(scope, {
-      direction: "before",
-      cursor: { epoch: head.epoch, seq: head.activeSegmentStartSeq },
-      limit: HANDOFF_TAIL_LIMIT,
-    });
     const markerPage = await this.timeline.fetch(scope, {
       direction: "before",
       cursor: { epoch: head.epoch, seq: head.activeSegmentStartSeq + 1 },
@@ -3825,8 +3824,7 @@ export class AgentManager {
         ? markerRow.item.fromProvider
         : fallbackFromProvider;
     return buildProviderSwitchHandoff({
-      rows: beforePage.rows,
-      hasOlder: beforePage.hasOlder,
+      newestFirst: this.timeline.walkBack(scope, { beforeSeq: head.activeSegmentStartSeq }),
       fromProvider,
       toProvider,
       agentTitle,
@@ -3843,13 +3841,8 @@ export class AgentManager {
     if (existingLive) {
       await this.settleOpenRewind(existingLive, { judge: false });
     }
-    const tail = await this.timeline.fetch(scope, {
-      direction: "tail",
-      limit: HANDOFF_TAIL_LIMIT,
-    });
     return buildProviderSwitchHandoff({
-      rows: tail.rows,
-      hasOlder: tail.hasOlder,
+      newestFirst: this.timeline.walkBack(scope),
       fromProvider: source.fromProvider,
       toProvider,
       agentTitle: source.persistedTitle,
@@ -9700,6 +9693,19 @@ export class AgentManager {
       provider,
       ...(turnId !== undefined ? { turnId } : {}),
     };
+    if (item.type === "notification" || item.type === "error") {
+      this.logger.info(
+        {
+          agentId,
+          provider,
+          ...(turnId !== undefined ? { turnId } : {}),
+          itemType: item.type,
+          ...(item.type === "notification" ? { noticeLevel: item.level } : {}),
+          message: item.message,
+        },
+        "agent.timeline.notice",
+      );
+    }
     const result = await this.timeline.ingest(
       { agentId },
       {
@@ -10792,13 +10798,11 @@ export class AgentManager {
 
 function matchesImportableSessionQuery(
   session: ImportableProviderSession,
-  rawQuery: string | undefined,
+  query: string | undefined,
 ): boolean {
-  const query = rawQuery?.trim().toLowerCase();
-  if (!query) return true;
-  const cwdBasename = basename(session.cwd.replaceAll("\\", "/"));
-  return [session.title, session.firstPromptPreview, session.lastPromptPreview, cwdBasename].some(
-    (value) => value?.toLowerCase().includes(query),
+  if (!query || matchesSessionQuery(session, query)) return true;
+  return [session.firstPromptPreview, session.lastPromptPreview].some((value) =>
+    value?.toLowerCase().includes(query),
   );
 }
 
