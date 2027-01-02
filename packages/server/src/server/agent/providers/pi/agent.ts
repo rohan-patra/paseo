@@ -1962,7 +1962,14 @@ export class PiRpcAgentSession implements AgentSession {
         this.activeAssistantMessageId = null;
         this.pendingSteerSubmissions.length = 0;
         this.clearNoTurnBuffers();
-        if (isPiRequestAbortError(error)) {
+        const aborted = isPiRequestAbortError(error);
+        this.settleStreamRetry(
+          aborted
+            ? { status: "canceled" }
+            : { status: "failed", error: toDiagnosticErrorMessage(error) },
+          turnId,
+        );
+        if (aborted) {
           this.emit({
             type: "turn_canceled",
             provider: this.provider,

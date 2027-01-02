@@ -3638,6 +3638,33 @@ describe("PiRpcAgentSession", () => {
     },
   );
 
+  test.each([
+    { error: "Connection lost", status: "failed" },
+    { error: "Request was aborted", status: "canceled" },
+  ])("settles the retry row when Pi's prompt rejects with $error", async ({ error, status }) => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    let reject!: (error: Error) => void;
+    fakeSession.prompt = () => new Promise((_, rejectPrompt) => (reject = rejectPrompt));
+    await session.startTurn("hello");
+    await vi.waitFor(() => expect(reject).toBeDefined());
+
+    fakeSession.emit({ type: "turn_start" });
+    fakeSession.emit({
+      type: "auto_retry_start",
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2000,
+      errorMessage: "Request timed out.",
+    });
+    reject(new Error(error));
+
+    const isRetryRow = (item: AgentTimelineItem) =>
+      item.type === "tool_call" && item.name === "pi_retry";
+    const lastRetryRow = () => events.timelineItems().findLast(isRetryRow);
+    await vi.waitFor(() => expect(lastRetryRow()).toMatchObject({ status }));
+  });
+
   test("flushing pre-retry buffered content on interrupt does not mark an active retry reconnected", async () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();
