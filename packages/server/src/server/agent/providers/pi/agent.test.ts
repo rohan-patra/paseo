@@ -3670,6 +3670,35 @@ describe("PiRpcAgentSession", () => {
     await vi.waitFor(() => expect(lastRetryRow()).toMatchObject({ status }));
   });
 
+  test("settles a retry row that arrives after a failed Stop when Pi then exits", async () => {
+    const { pi, session, events } = await createSession();
+    const fakeSession = pi.latestSession();
+    await session.startTurn("hello");
+    fakeSession.emit({ type: "turn_start" });
+    fakeSession.abort = async () => {
+      throw new Error("abort rejected");
+    };
+    await session.interrupt();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // Pi never stopped: it retries, and dies before the next attempt starts.
+    fakeSession.emit({
+      type: "auto_retry_start",
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 2000,
+      errorMessage: "Request timed out.",
+    });
+
+    fakeSession.emit({ type: "process_exit", error: "Pi exited" });
+
+    const isRetryRow = (item: AgentTimelineItem) =>
+      item.type === "tool_call" && item.name === "pi_retry";
+    expect(events.timelineItems().findLast(isRetryRow)).toMatchObject({
+      status: "failed",
+      error: "Pi exited",
+    });
+  });
+
   test("flushing pre-retry buffered content on interrupt does not mark an active retry reconnected", async () => {
     const { pi, session, events } = await createSession();
     const fakeSession = pi.latestSession();

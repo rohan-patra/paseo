@@ -3253,7 +3253,11 @@ export class PiRpcAgentSession implements AgentSession {
     this.interruptingTurn = null;
     if (!this.activeTurnId && !this.activeTurnStarted) {
       this.activeAssistantContent.reset();
-      this.streamRetry.clear();
+      // A retry reported after a failed Stop has no turn, but its row is still open.
+      this.settleStreamRetry(
+        stopped ? { status: "canceled" } : { status: "failed", error },
+        undefined,
+      );
       return;
     }
     const turnId = this.currentTurnIdForEvent();
